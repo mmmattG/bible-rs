@@ -24,6 +24,16 @@
       "versions": [
         {
           "version": "0.2.0",
+          "date": "2026-12-01T21:58:31Z",
+          "localizedDescription": "Changes since ios-v0.2.0-b206:\n\n• Add YouVersion Platform provider and full online Keychain parity on macOS and iOS (aa70c0f)\n• Add user-entered ESV API key support on iOS via Keychain (874c393)\n• Stick to GitHub-hosted runners (defer Blacksmith setup) (448427b)\n• Speed up device-only iOS builds and add opt-in Blacksmith CI runners (1280efc)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b206 [skip ci] (ae1cc7b)",
+          "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b211/Bible-0.2.0-b211-unsigned.ipa",
+          "size": 12285702,
+          "minOSVersion": "17.0",
+          "buildVersion": "211",
+          "sha256": "e2edc79ae0ac7b83fbd5ef23f5a3fb0545a2e8337bccae4cfc6bc005440e6462"
+        },
+        {
+          "version": "0.2.0",
           "date": "2026-12-01T20:43:39Z",
           "localizedDescription": "The first release of Bible for iPhone and iPad.\n\n\nCommit: Allow choosing macOS runner in SideStore workflow (4f353a1)",
           "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b206/Bible-0.2.0-b206-unsigned.ipa",
@@ -38,10 +48,10 @@
         "privacy": {}
       },
       "version": "0.2.0",
-      "versionDate": "2026-12-01T20:43:39Z",
-      "versionDescription": "The first release of Bible for iPhone and iPad.\n\n\nCommit: Allow choosing macOS runner in SideStore workflow (4f353a1)",
-      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b206/Bible-0.2.0-b206-unsigned.ipa",
-      "size": 11530509
+      "versionDate": "2026-12-01T21:58:31Z",
+      "versionDescription": "Changes since ios-v0.2.0-b206:\n\n• Add YouVersion Platform provider and full online Keychain parity on macOS and iOS (aa70c0f)\n• Add user-entered ESV API key support on iOS via Keychain (874c393)\n• Stick to GitHub-hosted runners (defer Blacksmith setup) (448427b)\n• Speed up device-only iOS builds and add opt-in Blacksmith CI runners (1280efc)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b206 [skip ci] (ae1cc7b)",
+      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b211/Bible-0.2.0-b211-unsigned.ipa",
+      "size": 12285702
     }
   ],
   "news": []
