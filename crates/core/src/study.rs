@@ -31,7 +31,7 @@ pub use crate::highlight::{Highlight, TextSpan};
 use crate::memory::{Grade, Memorised, MemoryOrder, Progress, Review, Schedule};
 use crate::sync::{
     self, BookmarkChange, HighlightPart, HighlightsChange, Hlc, MemoryChange, MemoryReviewChange, NoteChange,
-    NotePick, NoteVersion, Pick, PlanChange, PlanReadChange, VerseKey, is_false, lww,
+    NotePick, NoteVersion, Pick, PlanChange, PlanReadChange, VerseKey, is_false, is_zero_u8, lww,
 };
 pub use crate::sync::{Changes, MergeMode, MergeReport, NoteConflict, Stamp};
 
@@ -214,7 +214,7 @@ CREATE TABLE IF NOT EXISTS memory(
     reps INTEGER NOT NULL, lapses INTEGER NOT NULL, last_review INTEGER,
     updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
-    instance_id TEXT NOT NULL DEFAULT '',
+    instance_id TEXT NOT NULL DEFAULT '', last_chapter INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(book, chapter, verse));
 CREATE TABLE IF NOT EXISTS memory_reviews(
     book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL,
@@ -341,8 +341,25 @@ fn review_mismatches(last_verse: u8, translation: &str, passage_id: &str, m: &Me
     if !passage_id.is_empty() && !m.instance_id.is_empty() {
         return passage_id != m.instance_id;
     }
-    (last_verse != 0 && last_verse != m.last.verse)
+    // A recall tagged only with a verse number was of a passage within one chapter.
+    (last_verse != 0 && (last_verse != m.last.verse || m.last.chapter != m.first.chapter))
         || (!translation.is_empty() && translation != m.translation)
+}
+
+/// A passage's last verse as stored: in chapter `last_chapter`, or (when 0) in its first verse's.
+fn last_of(first: VerseRef, last_chapter: u8, last_verse: u8) -> VerseRef {
+    let chapter = if last_chapter == 0 { first.chapter } else { last_chapter };
+    VerseRef::new(first.book, chapter, last_verse)
+}
+
+/// The chapter a passage ends in when it isn't the one it starts in; 0 otherwise.
+fn last_chapter_tag(m: &Memorised) -> u8 {
+    if m.last.chapter == m.first.chapter { 0 } else { m.last.chapter }
+}
+
+/// Whether `first..=last` can be memorised: verses of one book, perhaps across chapters, in order.
+fn is_passage(first: VerseRef, last: VerseRef) -> bool {
+    first.book == last.book && first <= last && ChapterIdx::new(last.book, last.chapter).is_some()
 }
 
 /// An id unique to the change stamped `stamp`.
@@ -523,6 +540,7 @@ fn ensure_memory_sync(conn: &Connection, device: &str) -> Result<()> {
     add("memory_reviews", "translation", "TEXT NOT NULL DEFAULT ''")?;
     add("memory_reviews", "hints", "INTEGER NOT NULL DEFAULT 0")?;
     add("memory", "instance_id", "TEXT NOT NULL DEFAULT ''")?;
+    add("memory", "last_chapter", "INTEGER NOT NULL DEFAULT 0")?;
     add("memory_reviews", "passage_id", "TEXT NOT NULL DEFAULT ''")?;
     let sql: String = conn.query_row(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_reviews'",
@@ -828,12 +846,16 @@ impl StudyStore {
             conn,
             &format!(
                 "SELECT book, chapter, verse, last_verse, translation, created, due, stability, difficulty,
-                        reps, lapses, last_review, {META}, instance_id FROM memory"
+                        reps, lapses, last_review, {META}, instance_id, last_chapter FROM memory"
             ),
             |r| {
                 let first = verse(r)?;
                 let last_verse = u8::try_from(r.get::<_, i64>(3)?).ok();
-                let last = first.zip(last_verse).map(|(f, n)| VerseRef::new(f.book, f.chapter, n));
+                let last_chapter = u8::try_from(r.get::<_, i64>(17)?).unwrap_or(0);
+                let last = first
+                    .zip(last_verse)
+                    .map(|(f, n)| last_of(f, last_chapter, n))
+                    .filter(|&l| first.is_some_and(|f| is_passage(f, l)));
                 let schedule = Schedule {
                     due: r.get(6)?,
                     stability: r.get(7)?,
@@ -852,8 +874,9 @@ impl StudyStore {
         self.memory_revs.clear();
         for (first, last, translation, created, schedule, instance_id, (rev, deleted)) in memory {
             saw(&rev);
-            let Some((first, last)) = first.zip(last) else { continue };
+            let Some(first) = first else { continue };
             if !deleted {
+                let Some(last) = last else { continue };
                 let progress = Progress::NEW;
                 let kept = before.get(&first.key()).filter(|m| {
                     (m.last, m.translation.as_str(), m.created, m.instance_id.as_str())
@@ -1551,6 +1574,12 @@ impl StudyStore {
         self.memory.values().filter(|m| m.overlaps(first, last)).collect()
     }
 
+    /// The passages with verses in chapter `c`, in the Bible's order: one that runs on from the
+    /// chapter before as well as those that start in it.
+    pub fn memorised_in_chapter(&self, c: ChapterIdx) -> Vec<&Memorised> {
+        self.memory.values().filter(|m| m.covers_chapter(c)).collect()
+    }
+
     /// The passages due at `now`, the longest overdue first.
     pub fn due(&self, now: i64) -> Vec<&Memorised> {
         self.memorised().into_iter().filter(|m| m.schedule.is_due(now)).collect()
@@ -1560,11 +1589,17 @@ impl StudyStore {
         self.memory.values().filter(|m| m.schedule.is_due(now)).count()
     }
 
-    /// Starts memorising verses `first..=last` (one chapter) as `translation` has them, due now.
-    /// Passages it overlaps are replaced.
+    /// Starts memorising verses `first..=last` (one book, perhaps across chapters) as
+    /// `translation` has them, due now. Passages it overlaps are replaced.
     pub fn memorise(&mut self, first: VerseRef, last: VerseRef, translation: &str) -> Result<()> {
-        if first.chapter_idx() != last.chapter_idx() || last < first {
-            bail!("a passage to memorise is verses of one chapter");
+        if first.book != last.book {
+            bail!("a passage to memorise is verses of one book");
+        }
+        if last < first {
+            bail!("a passage to memorise ends after it starts");
+        }
+        if !is_passage(first, last) {
+            bail!("{} has no chapter {}", last.book.name(), last.chapter);
         }
         let overlapping: Vec<VerseRef> =
             self.memory.values().filter(|m| m.overlaps(first, last)).map(|m| m.first).collect();
@@ -1818,18 +1853,19 @@ impl StudyStore {
                     )
                 });
             let instance_id = passage.as_ref().map_or("", |m| m.instance_id.as_str());
+            let last_chapter = passage.as_ref().map_or(0, |m| m.last.chapter);
             self.exec(
                 "INSERT INTO memory(book, chapter, verse, last_verse, translation, created, due,
                      stability, difficulty, reps, lapses, last_review, updated_ms, device, deleted, seq,
-                     instance_id)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                     instance_id, last_chapter)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(book, chapter, verse) DO UPDATE SET
                      last_verse = excluded.last_verse, translation = excluded.translation,
                      created = excluded.created, due = excluded.due, stability = excluded.stability,
                      difficulty = excluded.difficulty, reps = excluded.reps, lapses = excluded.lapses,
                      last_review = excluded.last_review, updated_ms = excluded.updated_ms,
                      device = excluded.device, deleted = excluded.deleted, seq = excluded.seq,
-                     instance_id = excluded.instance_id",
+                     instance_id = excluded.instance_id, last_chapter = excluded.last_chapter",
                 params![
                     first.book.info().code,
                     first.chapter,
@@ -1847,7 +1883,8 @@ impl StudyStore {
                     rev.stamp.device,
                     passage.is_none(),
                     rev.seq,
-                    instance_id
+                    instance_id,
+                    last_chapter
                 ],
             )?;
         }
@@ -2113,6 +2150,7 @@ impl StudyStore {
                     ExportMemorised {
                         verse: entry(m.first),
                         last_verse: m.last.verse,
+                        last_chapter: last_chapter_tag(m),
                         translation: m.translation.clone(),
                         created: rfc3339(m.created),
                         due: rfc3339(m.schedule.due),
@@ -2398,6 +2436,7 @@ impl StudyStore {
             changes.memory.push(MemoryChange {
                 verse: first.clone(),
                 last_verse: m.last_verse,
+                last_chapter: m.last_chapter,
                 translation: m.translation.clone(),
                 created,
                 due: parse_rfc3339(&m.due).unwrap_or(created),
@@ -2655,6 +2694,7 @@ impl StudyStore {
             c.memory.push(MemoryChange {
                 verse: key_of(v),
                 last_verse: m.map(|m| m.last.verse).unwrap_or(0),
+                last_chapter: m.map(last_chapter_tag).unwrap_or(0),
                 translation: m.map(|m| m.translation.clone()).unwrap_or_default(),
                 created: m.map_or(0, |m| m.created),
                 due: s.map_or(0, |s| s.due),
@@ -2938,7 +2978,8 @@ impl StudyStore {
         for c in &changes.memory {
             let Some(first) = verse_of(&c.verse) else { continue };
             let k = first.key();
-            if !c.deleted && c.last_verse < first.verse {
+            let last = last_of(first, c.last_chapter, c.last_verse);
+            if !c.deleted && !is_passage(first, last) {
                 // A damaged record: skipped before it can touch anything here.
                 continue;
             }
@@ -2965,7 +3006,7 @@ impl StudyStore {
                 Vec::new()
             };
             let differs = self.memory.get(&k).is_some_and(|m| {
-                m.last.verse != c.last_verse
+                m.last != last
                     || m.translation != c.translation
                     || m.schedule.due != c.due
                     || m.schedule.reps != c.reps
@@ -2990,7 +3031,7 @@ impl StudyStore {
             // backup's) replaces it. Passages from before instance ids tell by their start.
             let same = self.memory.get(&k).filter(|m| {
                 mode == MergeMode::Sync
-                    && m.last.verse == c.last_verse
+                    && m.last == last
                     && m.translation == c.translation
                     && if m.instance_id.is_empty() || c.instance_id.is_empty() {
                         m.created == c.created || m.created == 0 || c.created == 0
@@ -3010,10 +3051,6 @@ impl StudyStore {
             let passage = if c.deleted {
                 None
             } else {
-                let last = VerseRef::new(first.book, first.chapter, c.last_verse);
-                if last < first {
-                    continue;
-                }
                 Some(Memorised {
                     first,
                     last,
@@ -3038,7 +3075,7 @@ impl StudyStore {
                 }
                 if let Some(old) = self.memory.get(&k).cloned()
                     && ((replaces && mode == MergeMode::Sync)
-                        || old.last.verse != m.last.verse
+                        || old.last != m.last
                         || old.translation != m.translation)
                 {
                     // Only grades of the outgoing passage: a newer recall of the incoming one may
@@ -3222,6 +3259,9 @@ struct ExportMemorised {
     #[serde(flatten)]
     verse: ExportVerse,
     last_verse: u8,
+    /// Chapter of the last verse when it isn't the first verse's (absent: it is).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    last_chapter: u8,
     translation: String,
     created: String,
     due: String,
@@ -3528,7 +3568,10 @@ mod tests {
             assert_eq!(s.memorised().len(), 1);
             s.review(v(17), Grade::Good, false, now()).unwrap();
             assert!(s.due(now()).is_empty());
-            assert!(s.memorise(v(18), VerseRef::new(BookId(42), 4, 1), "kjv").is_err());
+            assert!(s.memorise(v(18), VerseRef::new(BookId(43), 1, 1), "kjv").is_err(), "another book");
+            assert!(s.memorise(v(18), v(17), "kjv").is_err(), "backwards");
+            assert!(s.memorise(v(18), VerseRef::new(BookId(42), 22, 1), "kjv").is_err(), "no John 22");
+            assert_eq!(s.memorised().len(), 1, "a refused passage replaces nothing");
         }
         let mut s = StudyStore::open(&path).unwrap();
         let m = s.memorised_at(v(18)).cloned().unwrap();
@@ -3587,6 +3630,88 @@ mod tests {
         assert_eq!(m.schedule.stability, saved.schedule.stability);
         assert!(restored.memorised_at(v(18)).is_none());
         assert_eq!(restored.reviews(v(16)), s.reviews(v(16)), "and so does every recall");
+    }
+
+    fn isaiah(chapter: u8, verse: u8) -> VerseRef {
+        VerseRef::new(BookId::from_code("ISA").unwrap(), chapter, verse)
+    }
+
+    fn isaiah_chapter(chapter: u8) -> ChapterIdx {
+        ChapterIdx::new(BookId::from_code("ISA").unwrap(), chapter).unwrap()
+    }
+
+    #[test]
+    fn a_passage_across_chapters_is_memorised_kept_and_backed_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "bible-memory-chapters-{}-{}",
+            std::process::id(),
+            crate::sync::new_device_id()
+        ));
+        let path = dir.join("study.sqlite");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (first, last) = (isaiah(52, 13), isaiah(53, 12));
+        {
+            let mut s = StudyStore::open(&path).unwrap();
+            s.memorise(first, last, "kjv").unwrap();
+            let m = s.memorised_at(isaiah(53, 5)).cloned().unwrap();
+            assert_eq!((m.first, m.last, m.reference()), (first, last, "Isaiah 52:13–53:12".to_string()));
+            assert!(s.memorised_at(isaiah(52, 12)).is_none() && s.memorised_at(isaiah(53, 13)).is_none());
+            s.review(first, Grade::Good, false, now()).unwrap();
+        }
+        let s = StudyStore::open(&path).unwrap();
+        let m = s.memorised_at(isaiah(52, 15)).cloned().unwrap();
+        assert_eq!((m.first, m.last, m.schedule.reps), (first, last, 1), "kept across a reopen");
+        let in_chapter =
+            |c| s.memorised_in_chapter(isaiah_chapter(c)).iter().map(|m| m.first).collect::<Vec<_>>();
+        assert_eq!((in_chapter(52), in_chapter(53)), (vec![first], vec![first]), "marked in both chapters");
+        assert!(in_chapter(51).is_empty() && in_chapter(54).is_empty());
+
+        let backup = s.export_json_with("KJV", |_| None, Include::EVERYTHING).unwrap();
+        assert!(backup.contains("\"last_chapter\": 53"), "{backup}");
+        assert!(s.export_markdown_with("KJV", |_| None, Include::EVERYTHING).contains("Isaiah 52:13–53:12"));
+        let mut restored = StudyStore::open_in_memory().unwrap();
+        restored.memorise(isaiah(53, 1), isaiah(53, 5), "web").unwrap();
+        restored.import_json(&backup).unwrap();
+        let back = restored.memorised_at(isaiah(53, 1)).cloned().unwrap();
+        assert_eq!((back.first, back.last, back.translation.as_str()), (first, last, "kjv"));
+        assert_eq!(back.schedule, m.schedule);
+        assert_eq!(restored.memorised().len(), 1, "the overlapping passage gave way");
+        assert_eq!(restored.reviews(first), s.reviews(first));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_passage_within_one_chapter_backs_up_without_a_last_chapter() {
+        let mut s = StudyStore::open_in_memory().unwrap();
+        s.memorise(isaiah(53, 1), isaiah(53, 5), "kjv").unwrap();
+        let backup = s.export_json_with("KJV", |_| None, Include::EVERYTHING).unwrap();
+        assert!(!backup.contains("last_chapter"), "{backup}");
+        assert!(s.changes_since(0, false).memory.iter().all(|c| c.last_chapter == 0));
+        let mut restored = StudyStore::open_in_memory().unwrap();
+        restored.import_json(&backup).unwrap();
+        assert_eq!(restored.memorised_at(isaiah(53, 1)).unwrap().last, isaiah(53, 5));
+    }
+
+    #[test]
+    fn passages_across_chapters_replace_those_they_overlap() {
+        let mut s = StudyStore::open_in_memory().unwrap();
+        let firsts = |s: &StudyStore| s.memorised().iter().map(|m| (m.first, m.last)).collect::<Vec<_>>();
+        s.memorise(isaiah(53, 1), isaiah(53, 5), "kjv").unwrap();
+        s.memorise(isaiah(52, 13), isaiah(53, 3), "kjv").unwrap();
+        assert_eq!(firsts(&s), [(isaiah(52, 13), isaiah(53, 3))], "it retires one in its second chapter");
+        s.memorise(isaiah(53, 1), isaiah(53, 5), "kjv").unwrap();
+        assert_eq!(firsts(&s), [(isaiah(53, 1), isaiah(53, 5))], "and gives way to one there");
+
+        s.memorise(isaiah(52, 1), isaiah(52, 12), "kjv").unwrap();
+        s.memorise(isaiah(53, 6), isaiah(54, 2), "kjv").unwrap();
+        assert_eq!(s.memorised().len(), 3, "neighbours that share no verse");
+        s.memorise(isaiah(52, 12), isaiah(54, 1), "kjv").unwrap();
+        assert_eq!(firsts(&s), [(isaiah(52, 12), isaiah(54, 1))], "one over three chapters retires them all");
+        for c in 52..=54 {
+            assert_eq!(s.memorised_in_chapter(isaiah_chapter(c)).len(), 1, "Isaiah {c}");
+        }
+        assert_eq!(s.memorised_in(isaiah(53, 13), isaiah(53, 13)).len(), 1, "the chapter between");
     }
 
     #[test]
@@ -4825,6 +4950,65 @@ mod sync_tests {
     }
 
     #[test]
+    fn a_passage_across_chapters_syncs_between_devices() {
+        let isaiah = |c, n| VerseRef::new(BookId::from_code("ISA").unwrap(), c, n);
+        let (mut a, clock) = device("aaaa", T0);
+        let (mut b, _) = device("bbbb", T0);
+        a.memorise(isaiah(52, 13), isaiah(53, 12), "kjv").unwrap();
+        let sent = a.changes_since(0, false);
+        assert_eq!((sent.memory[0].last_chapter, sent.memory[0].last_verse), (53, 12));
+        assert!(serde_json::to_string(&sent).unwrap().contains("\"last_chapter\":53"));
+        assert_eq!(sync(&a, &mut b).memory, 1);
+        assert_eq!(b.memorised_at(isaiah(53, 12)).unwrap().last, isaiah(53, 12));
+
+        later(&clock, 10);
+        a.review(isaiah(52, 13), Grade::Good, false, a.now_s()).unwrap();
+        sync(&a, &mut b);
+        assert_eq!(b.reviews(isaiah(52, 13)).len(), 1, "the recall belongs to the passage there too");
+        assert_eq!(
+            b.memorised_at(isaiah(53, 1)).unwrap().schedule,
+            a.memorised_at(isaiah(53, 1)).unwrap().schedule
+        );
+
+        // The same start and last verse number, a chapter further on: another passage.
+        later(&clock, 10);
+        a.memorise(isaiah(52, 13), isaiah(54, 12), "kjv").unwrap();
+        sync(&a, &mut b);
+        let m = b.memorised_at(isaiah(54, 1)).cloned().unwrap();
+        assert_eq!(m.last, isaiah(54, 12));
+        assert!(b.reviews(isaiah(52, 13)).is_empty(), "the replaced passage's recalls go with it");
+        assert!(m.is_new());
+    }
+
+    #[test]
+    fn overlapping_passages_across_chapters_from_two_devices_agree() {
+        let isaiah = |c, n| VerseRef::new(BookId::from_code("ISA").unwrap(), c, n);
+        let (mut a, clock_a) = device("aaaa", T0);
+        let (mut b, clock_b) = device("bbbb", T0);
+        b.memorise(isaiah(53, 1), isaiah(53, 5), "kjv").unwrap();
+        later(&clock_a, 10);
+        a.memorise(isaiah(52, 13), isaiah(53, 3), "kjv").unwrap();
+        later(&clock_b, 20);
+        sync(&a, &mut b);
+        sync(&b, &mut a);
+        for s in [&a, &b] {
+            let passages: Vec<_> = s.memorised().iter().map(|m| (m.first, m.last)).collect();
+            assert_eq!(passages, [(isaiah(52, 13), isaiah(53, 3))], "the newer one wins");
+        }
+    }
+
+    #[test]
+    fn a_passage_ending_in_a_chapter_its_book_lacks_is_skipped() {
+        let (mut a, _) = device("aaaa", T0);
+        let (mut b, _) = device("bbbb", T0);
+        a.memorise(v(16), VerseRef::new(BookId(42), 4, 2), "kjv").unwrap();
+        let mut sent = a.changes_since(0, false);
+        sent.memory[0].last_chapter = 22;
+        b.merge(&sent, MergeMode::Sync).unwrap();
+        assert!(b.memorised_at(v(16)).is_none());
+    }
+
+    #[test]
     fn a_newer_forget_drops_a_concurrent_review() {
         let (mut a, clock_a) = device("aaaa", T0);
         let (mut b, clock_b) = device("bbbb", T0);
@@ -5519,6 +5703,37 @@ mod sync_tests {
         assert_eq!(grades, [Grade::Easy, Grade::Again], "and still after reopening");
         assert!(s.memorised_at(v(16)).unwrap().is_relearning());
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forgotten_passage_stays_tombstoned_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "bible-tombstone-{}-{}",
+            std::process::id(),
+            sync::new_device_id()
+        ));
+        let path_a = dir.join("a.sqlite");
+        let path_b = dir.join("b.sqlite");
+        {
+            let mut a = StudyStore::open(&path_a).unwrap();
+            let mut b = StudyStore::open(&path_b).unwrap();
+            a.memorise(v(16), v(18), "kjv").unwrap();
+            let init = a.changes_since(0, false);
+            b.merge(&init, MergeMode::Sync).unwrap();
+            a.forget(v(16)).unwrap();
+        }
+        // Reopen A before syncing: the tombstone must survive reload and delete B's copy.
+        let mut a = StudyStore::open(&path_a).unwrap();
+        let mut b = StudyStore::open(&path_b).unwrap();
+        let tomb = a.changes_since(0, false);
+        assert!(tomb.memory.iter().any(|m| m.deleted), "tombstone kept after reopen");
+        b.merge(&tomb, MergeMode::Sync).unwrap();
+        assert!(b.memorised_at(v(16)).is_none(), "forgetting reaches B");
+        let older = b.changes_since(0, false);
+        a.merge(&older, MergeMode::Sync).unwrap();
+        assert!(a.memorised_at(v(16)).is_none(), "older copy doesn't resurrect it");
+        drop((a, b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

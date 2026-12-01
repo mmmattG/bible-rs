@@ -384,6 +384,53 @@ fn memorising_and_recall_plans() {
 }
 
 #[test]
+fn memorising_a_passage_across_chapters() {
+    let (bible, dir) = open("memory-chapters");
+    let isaiah = |chapter, verse| VerseRef { book: 22, chapter, verse };
+    bible.memorise(isaiah(52, 13), isaiah(53, 12), "kjv".into()).unwrap();
+    let m = bible.memorised_at(isaiah(53, 5)).unwrap();
+    assert_eq!(
+        (m.reference.as_str(), m.chapter_and_verses.as_str(), m.chapter_index, m.last_chapter_index),
+        ("Isaiah 52:13–53:12", "52:13–53:12", index("isa 52"), index("isa 53"))
+    );
+    let memorised = |chapter| {
+        bible
+            .marks("kjv".into(), index(chapter))
+            .into_iter()
+            .filter(|m| m.memorised)
+            .map(|m| m.verse)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(memorised("isa 52"), [13], "where it starts");
+    assert_eq!(memorised("isa 53"), [1], "and where it runs on into the next chapter");
+    assert!(memorised("isa 54").is_empty());
+    assert!(bible.has_passage("kjv".into(), m.clone()));
+    assert!(bible.has_passage("web".into(), m.clone()));
+    assert!(bible.review_passage(m, RecallGrade::Good, false).unwrap());
+    assert!(bible.memorised_at(isaiah(52, 13)).unwrap().mastery.is_some());
+
+    // Memorising part of it in its second chapter replaces it.
+    bible.memorise(isaiah(53, 1), isaiah(53, 5), "kjv".into()).unwrap();
+    let passages = bible.memorised_passages(MemoryOrder::Bible);
+    assert_eq!(passages.iter().map(|m| m.reference.as_str()).collect::<Vec<_>>(), ["Isaiah 53:1–5"]);
+    assert_eq!(passages[0].last_chapter_index, passages[0].chapter_index);
+    assert!(memorised("isa 52").is_empty());
+    assert!(
+        bible.memorise(isaiah(53, 1), VerseRef { book: 23, chapter: 1, verse: 1 }, "kjv".into()).is_err()
+    );
+
+    // The WEB leaves out Luke 17:36, so Luke 17:35–18:2 isn't all there, but 17:37–18:2 is.
+    let luke = |chapter, verse| VerseRef { book: 41, chapter, verse };
+    bible.memorise(luke(17, 35), luke(18, 2), "kjv".into()).unwrap();
+    let m = bible.memorised_at(luke(18, 1)).unwrap();
+    assert!(bible.has_passage("kjv".into(), m.clone()));
+    assert!(!bible.has_passage("web".into(), m));
+    bible.memorise(luke(17, 37), luke(18, 2), "kjv".into()).unwrap();
+    assert!(bible.has_passage("web".into(), bible.memorised_at(luke(18, 1)).unwrap()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_recall_of_a_replaced_passage_is_not_graded() {
     let (bible, dir) = open("memory-version");
     let v17 = VerseRef { verse: 17, ..JOHN_3_16 };
@@ -477,6 +524,13 @@ fn a_study_library_folder_carries_memorised_passages_between_devices() {
     assert_eq!((r.read, r.written), (0, 2));
     mac.sync_study_library(path.clone()).unwrap();
     assert!(mac.memorised_at(JOHN_3_16).is_none());
+
+    let isaiah = |chapter, verse| VerseRef { book: 22, chapter, verse };
+    phone.memorise(isaiah(52, 13), isaiah(53, 12), "kjv".into()).unwrap();
+    phone.sync_study_library(path.clone()).unwrap();
+    mac.sync_study_library(path.clone()).unwrap();
+    let m = mac.memorised_at(isaiah(53, 12)).unwrap();
+    assert_eq!((m.reference.as_str(), m.last_chapter_index), ("Isaiah 52:13–53:12", index("isa 53")));
 
     for d in [a, b, folder] {
         let _ = std::fs::remove_dir_all(d);

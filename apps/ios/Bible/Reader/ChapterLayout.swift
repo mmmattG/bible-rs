@@ -191,7 +191,7 @@ final class ChapterLayout {
     struct Decorations {
         var theme: Theme
         var selected: Set<Int> = []
-        /// A passage of this chapter being recalled.
+        /// A passage being recalled, bound to this chapter's layout.
         var recall: RecallSession?
         /// A passage elsewhere is being recalled: this chapter is dimmed.
         var dimmed = false
@@ -326,17 +326,16 @@ final class ChapterLayout {
     private func drawRecalling(_ rect: CGRect, decorations d: Decorations, ctx: CGContext) {
         let local = rect.offsetBy(dx: -origin.x, dy: -origin.y)
         let visible = manager.glyphRange(forBoundingRect: local, in: container)
-        guard let session = d.recall else {
+        // Drawing happens on the main thread, where the session lives.
+        let index = index
+        guard let session = d.recall, let drawing = MainActor.assumeIsolated({ session.drawing(of: index) }) else {
             ctx.saveGState()
             ctx.setAlpha(RecallSession.dim)
             if visible.length > 0 { manager.drawGlyphs(forGlyphRange: visible, at: origin) }
             ctx.restoreGState()
             return
         }
-        // Drawing happens on the main thread, where the session lives.
-        let (range, runs, rules) = MainActor.assumeIsolated {
-            (session.text.range, session.runs(), session.rules())
-        }
+        let (range, runs, rules) = drawing
         let passage = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         let before = NSIntersectionRange(visible, NSRange(location: 0, length: passage.location))
         let after = NSIntersectionRange(

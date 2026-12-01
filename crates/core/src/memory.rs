@@ -19,7 +19,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::books::VerseRef;
+use crate::books::{ChapterIdx, VerseRef};
 use crate::model::VerseView;
 
 const DAY: i64 = 86_400;
@@ -392,7 +392,8 @@ pub enum MemoryOrder {
     Bible,
 }
 
-/// A passage being memorised: verses `first..=last` of one chapter, learnt in one translation.
+/// A passage being memorised: verses `first..=last` of one book, perhaps across chapters, learnt
+/// in one translation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Memorised {
     pub first: VerseRef,
@@ -419,12 +420,25 @@ impl Memorised {
         self.first <= last && first <= self.last
     }
 
-    /// "John 3:16" or "John 3:16–18".
+    /// Whether it has verses in chapter `c`.
+    pub fn covers_chapter(&self, c: ChapterIdx) -> bool {
+        self.first.chapter_idx() <= c && c <= self.last.chapter_idx()
+    }
+
+    /// "John 3:16", "John 3:16–18" or "Isaiah 52:13–53:12".
     pub fn reference(&self) -> String {
-        if self.first == self.last {
-            self.first.to_string()
+        format!("{} {}", self.first.book.ref_name(), self.chapter_and_verses())
+    }
+
+    /// The reference without the book: "3:16", "3:16–18" or "52:13–53:12".
+    pub fn chapter_and_verses(&self) -> String {
+        let (first, last) = (self.first, self.last);
+        if first == last {
+            format!("{}:{}", first.chapter, first.verse)
+        } else if first.chapter == last.chapter {
+            format!("{}:{}–{}", first.chapter, first.verse, last.verse)
         } else {
-            format!("{}–{}", self.first, self.last.verse)
+            format!("{}:{}–{}:{}", first.chapter, first.verse, last.chapter, last.verse)
         }
     }
 
@@ -1001,6 +1015,39 @@ mod tests {
             full.push(next);
             assert_eq!(s.step(&next), replay(NOW, &full).0, "hints: {hints}");
         }
+    }
+
+    #[test]
+    fn a_reference_names_the_last_chapter_only_when_it_is_another() {
+        let isaiah = crate::books::BookId::from_code("ISA").unwrap();
+        let mut m = passage(16, &[]);
+        assert_eq!((m.reference(), m.chapter_and_verses()), ("John 3:16".into(), "3:16".into()));
+        m.last.verse = 18;
+        assert_eq!((m.reference(), m.chapter_and_verses()), ("John 3:16–18".into(), "3:16–18".into()));
+        m.first = VerseRef::new(isaiah, 52, 13);
+        m.last = VerseRef::new(isaiah, 53, 12);
+        assert_eq!(m.reference(), "Isaiah 52:13–53:12");
+        assert_eq!(m.chapter_and_verses(), "52:13–53:12");
+    }
+
+    #[test]
+    fn a_passage_across_chapters_contains_and_overlaps_by_whole_verses() {
+        let isaiah = crate::books::BookId::from_code("ISA").unwrap();
+        let v = |c, n| VerseRef::new(isaiah, c, n);
+        let mut m = passage(1, &[]);
+        (m.first, m.last) = (v(52, 13), v(53, 12));
+        assert!(m.contains(v(52, 15)) && m.contains(v(53, 1)) && m.contains(v(53, 12)));
+        assert!(!m.contains(v(52, 12)) && !m.contains(v(53, 13)) && !m.contains(v(54, 1)));
+        assert!(m.overlaps(v(53, 1), v(53, 5)), "inside the second chapter");
+        assert!(m.overlaps(v(52, 1), v(52, 13)));
+        assert!(m.overlaps(v(53, 12), v(54, 3)));
+        assert!(!m.overlaps(v(52, 1), v(52, 12)));
+        assert!(!m.overlaps(v(53, 13), v(54, 3)));
+        let chapter = |c| crate::books::ChapterIdx::new(isaiah, c).unwrap();
+        assert!(m.covers_chapter(chapter(52)) && m.covers_chapter(chapter(53)));
+        assert!(!m.covers_chapter(chapter(51)) && !m.covers_chapter(chapter(54)));
+        assert!(m.is_version(v(52, 13), v(53, 12), "kjv", NOW, 0));
+        assert!(!m.is_version(v(52, 13), v(52, 12), "kjv", NOW, 0), "the same last verse of another chapter");
     }
 
     fn passage(verse: u8, log: &[Review]) -> Memorised {

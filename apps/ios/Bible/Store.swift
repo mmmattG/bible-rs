@@ -689,11 +689,14 @@ final class Store {
     func tap(verse: Int, chapter: Int) {
         guard recall == nil else { return }
         barsHidden = false
-        if var s = selection, s.chapter == chapter {
-            if s.verses.contains(verse) { s.verses.remove(verse) } else { s.verses.insert(verse) }
+        let picked = SelectedVerse(chapter: chapter, verse: verse)
+        let bookIndex = book(of: chapter).index
+        // Verses across chapters of one book; a verse in another book starts afresh.
+        if var s = selection, s.book == bookIndex {
+            if s.verses.contains(picked) { s.verses.remove(picked) } else { s.verses.insert(picked) }
             selection = s.verses.isEmpty ? nil : s
         } else {
-            selection = VerseSelection(chapter: chapter, verses: [verse])
+            selection = VerseSelection(book: bookIndex, verses: [picked])
         }
     }
 
@@ -706,23 +709,45 @@ final class Store {
     }
 
     var selectedRefs: [VerseRef] {
-        guard let s = selection else { return [] }
-        return s.verses.sorted().map { ref(chapter: s.chapter, verse: $0) }
+        selectedVerses.map { ref(chapter: $0.chapter, verse: $0.verse) }
     }
 
-    /// "John 3:16", "John 3:16–18" or "John 3:16, 18".
+    private var selectedVerses: [SelectedVerse] { selection?.verses.sorted() ?? [] }
+
+    /// The selected verses run on without a gap, across a chapter's end too.
+    private var selectionContiguous: Bool {
+        let verses = selectedVerses
+        return zip(verses, verses.dropFirst()).allSatisfy { a, b in
+            if a.chapter == b.chapter { return b.verse == a.verse + 1 }
+            return b.chapter == a.chapter + 1 && b.verse == 1 && a.verse == lastVerse(of: a.chapter)
+        }
+    }
+
+    /// The chapter's last verse in the translation being read.
+    private func lastVerse(of chapter: Int) -> Int {
+        bible.chapter(translation: settings.translation, index: UInt16(chapter), options: contentOptions)
+            .blocks.flatMap(\.runs).map { Int($0.verse) }.max() ?? 0
+    }
+
+    /// "John 3:16", "John 3:16–18", "John 3:16–4:2", or "John 3:16, 18, 4:2".
     var selectionLabel: String {
         let refs = selectedRefs
         guard let first = refs.first, let last = refs.last else { return "" }
-        let contiguous = Int(last.verse) - Int(first.verse) == refs.count - 1
-        if contiguous { return rangeLabel(from: first, to: last) }
-        return rangeLabel(from: first, to: first) + ", " + refs.dropFirst().map { "\($0.verse)" }.joined(separator: ", ")
+        if selectionContiguous { return rangeLabel(from: first, to: last) }
+        var parts = [rangeLabel(from: first, to: first)]
+        for (previous, ref) in zip(refs, refs.dropFirst()) {
+            parts.append(ref.chapter == previous.chapter ? "\(ref.verse)" : "\(ref.chapter):\(ref.verse)")
+        }
+        return parts.joined(separator: ", ")
     }
 
     var selectionMarks: [VerseMarks] {
         guard let s = selection else { return [] }
-        return bible.marks(translation: settings.translation, chapter: UInt16(s.chapter))
-            .filter { s.verses.contains(Int($0.verse)) }
+        return s.chapters.flatMap { chapter in
+            let verses = s.verses(in: chapter)
+            return bible.marks(translation: settings.translation, chapter: UInt16(chapter))
+                .filter { verses.contains(Int($0.verse)) }
+        }
     }
 
     func highlightSelection(_ color: HighlightColor?) {
@@ -732,8 +757,7 @@ final class Store {
 
     func toggleBookmarkOnSelection() {
         let refs = selectedRefs
-        let marked = Set(selectionMarks.filter(\.bookmark).map(\.verse))
-        let on = refs.contains { !marked.contains($0.verse) }
+        let on = selectionMarks.filter(\.bookmark).count < refs.count
         study { for ref in refs { try bible.setBookmark(verse: ref, on: on) } }
         show(on ? (refs.count == 1 ? "Bookmarked" : "Bookmarked \(refs.count) verses") : "Bookmark removed")
         selection = nil
@@ -786,7 +810,7 @@ final class Store {
             selection = nil
             return
         }
-        guard Int(last.verse) - Int(first.verse) == refs.count - 1 else {
+        guard selectionContiguous else {
             show("Select verses next to each other")
             return
         }

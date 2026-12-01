@@ -4,7 +4,8 @@
 //! opens the Memory page: suggested passages lead, a row recalls just its passage and returns, and
 //! Practise recalls the suggested ones in turn (or one book's, in Bible order). Each passage keeps
 //! its own hints. A passage the translation doesn't have all of is skipped, parallel columns wait,
-//! and Back returns to the page and reading place the recall began from.
+//! and Back returns to the page and reading place the recall began from. A passage can run on into
+//! the next chapter: selected, memorised, marked, listed and recalled as one.
 //! Its own test binary because it sets `BIBLE_RS_OFFSCREEN` (see `book_picker_app.rs`).
 
 use std::sync::Arc;
@@ -100,6 +101,46 @@ fn shows_counts(h: &Harness<'_, BibleApp>) -> bool {
     texts(h).iter().any(|(t, _)| {
         t.contains(" · ") || t.split_once(" of ").is_some_and(|(a, b)| numeric(a) && numeric(b))
     })
+}
+
+/// How strongly the words `needle` show (0 hidden, 1 full ink), at their most visible glyph.
+fn ink(h: &Harness<'_, BibleApp>, needle: &str) -> f32 {
+    fn find(shape: &egui::Shape, needle: &str) -> Option<f32> {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, needle)),
+            egui::Shape::Text(t) => {
+                let text = t.galley.text();
+                let start = text[..text.find(needle)?].chars().count();
+                let chars = start..start + needle.chars().count();
+                let mut base = 0;
+                let mut most = 0.0f32;
+                for placed in &t.galley.rows {
+                    for (i, glyph) in placed.row.glyphs.iter().enumerate() {
+                        if !chars.contains(&(base + i)) || !glyph.chr.is_alphanumeric() {
+                            continue;
+                        }
+                        let first = glyph.first_vertex as usize;
+                        for v in &placed.row.visuals.mesh.vertices[first..first + 4] {
+                            let c = if v.color == egui::Color32::PLACEHOLDER {
+                                t.fallback_color
+                            } else {
+                                v.color
+                            };
+                            most = most.max(c.a() as f32 / 255.0 * t.opacity_factor);
+                        }
+                    }
+                    base += placed.row.glyphs.len() + usize::from(placed.ends_with_newline);
+                }
+                Some(most)
+            }
+            _ => None,
+        }
+    }
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|s| find(&s.shape, needle))
+        .unwrap_or_else(|| panic!("{needle} on screen"))
 }
 
 fn key(h: &mut Harness<'_, BibleApp>, key: Key) {
@@ -488,5 +529,88 @@ fn a_memorised_verse_is_recalled_in_place() {
     // The page's right margin is 40 pt; the trash is 28 pt, 16 pt in from the row's end.
     click(&mut h, Pos2::new(1280.0 - 40.0 - 16.0 - 14.0, row.y));
     assert!(h.state().study.memorised_at(romans).is_none());
+
+    passages_across_chapters(&mut h);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Shift-click selects on into the next chapter, and M memorises the selection as one passage:
+/// marked where it starts in each chapter, listed by its whole reference, and recalled in place
+/// across both chapters. One the translation lacks a verse of, in either chapter, is skipped.
+fn passages_across_chapters(h: &mut Harness<'_, BibleApp>) {
+    let genesis = |c, n| VerseRef::new(BookId::GENESIS, c, n);
+    let chapter = |c| ChapterIdx::new(BookId::GENESIS, c).unwrap();
+    let (first, last) = (genesis(1, 30), genesis(2, 2));
+    h.state_mut().settings.translation = "kjv".into();
+    h.state_mut().pages.open(Page::Reader);
+    h.state_mut().reader.jump(chapter(1), Some(29), false);
+    h.run_steps(20);
+    let at = |h: &Harness<'_, BibleApp>, verse| {
+        h.state().reader.point_at(TextPos { verse, offset: 0, column: 0 }).expect("on screen")
+    };
+    let p = at(h, first);
+    click(h, p);
+    let p = at(h, last);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    click(h, p);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(h.state().reader.selection, Some((first, last)));
+    assert_eq!(
+        h.state().reader.selected_refs(),
+        [genesis(1, 30), genesis(1, 31), genesis(2, 1), genesis(2, 2)]
+    );
+    key(h, Key::Num1);
+    assert!(
+        h.state().study.highlight(genesis(1, 31)).is_some()
+            && h.state().study.highlight(genesis(2, 1)).is_some()
+    );
+    key(h, Key::M);
+    h.run_steps(4);
+    assert!(text_at(h, "Memorising Genesis 1:30–2:2").is_some());
+    let m = h.state().study.memorised_at(genesis(2, 1)).cloned().expect("memorised");
+    assert_eq!((m.first, m.last), (first, last));
+
+    // A card in the margin where it starts in each chapter.
+    assert_eq!(bible_rs::reader::memorised_marks(&h.state().study, chapter(1)), [30]);
+    assert_eq!(bible_rs::reader::memorised_marks(&h.state().study, chapter(2)), [1]);
+
+    open_memory(h);
+    let y = |h: &Harness<'_, BibleApp>, label: &str| text_at(h, label).unwrap_or_else(|| panic!("{label}")).y;
+    assert!(text_at(h, "Genesis 1:30–2:2").is_some(), "its whole reference");
+    click_text(h, "Bible order");
+    assert!(y(h, "1:30–2:2") < y(h, "23:1"), "Genesis first");
+    click_text(h, "Priority");
+
+    // Recalled in place: its verses in both chapters hide, those around them dim, and one reveal
+    // runs through them all.
+    click_text(h, "Genesis 1:30–2:2");
+    assert_eq!(recalling(h), Some(first));
+    let recall = h.state().reader.recall.as_ref().unwrap();
+    assert!(!recall.unavailable());
+    assert!(recall.contains(chapter(1), 30) && recall.contains(chapter(2), 2));
+    assert!(!recall.contains(chapter(1), 29) && !recall.contains(chapter(2), 3));
+    click_text(h, "Hints: first letters");
+    let dimmed = |a: f32| (0.1..0.5).contains(&a);
+    let (before, start, end, after) =
+        ("Behold, I have given", "every green herb", "Thus the heavens", "sanctified it");
+    assert!(dimmed(ink(h, before)) && dimmed(ink(h, after)), "1:29 and 2:3 dim");
+    assert_eq!((ink(h, start), ink(h, end)), (0.0, 0.0), "1:30 and 2:1 hide");
+    reveal(h);
+    assert!(ink(h, start) > 0.9 && ink(h, end) > 0.9, "both chapters show");
+    assert!(dimmed(ink(h, before)) && dimmed(ink(h, after)));
+    key(h, Key::Enter);
+    assert_eq!((recalling(h), h.state().pages.page), (None, Page::Memory));
+    assert_eq!(h.state().study.reviews(first).len(), 1, "graded as one passage");
+
+    // The WEB has no Luke 17:36, so Luke 17:35–18:2 can't be recalled in it, only skipped.
+    let luke = VerseRef::new(BookId(41), 17, 35);
+    h.state_mut().study.memorise(luke, VerseRef::new(BookId(41), 18, 2), "kjv").unwrap();
+    h.state_mut().settings.translation = "web".into();
+    h.run_steps(4);
+    click_text(h, "Luke 17:35–18:2");
+    assert_eq!(recalling(h), Some(luke));
+    assert!(h.state().reader.recall.as_ref().unwrap().unavailable());
+    assert!(text_at(h, "Not all of it is in this translation").is_some() && text_at(h, "Skip").is_some());
+    key(h, Key::Escape);
+    assert_eq!((recalling(h), h.state().pages.page), (None, Page::Memory));
 }

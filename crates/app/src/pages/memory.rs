@@ -110,11 +110,7 @@ impl State {
                 }
                 y += 32.0;
                 for m in book {
-                    let label = if m.first == m.last {
-                        format!("{}:{}", m.first.chapter, m.first.verse)
-                    } else {
-                        format!("{}:{}–{}", m.first.chapter, m.first.verse, m.last.verse)
-                    };
+                    let label = m.chapter_and_verses();
                     let row = Row { m, label: &label, lead: m.is_suggested(now) };
                     y = passage_row(ui, &painter, p, theme, content, y, row, actions);
                 }

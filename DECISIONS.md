@@ -190,9 +190,10 @@ Memorising is speculative: it may be more than a reader that is "just the Bible"
 it can be dropped without touching anything else. It treats memorising as one more thing you do to
 verses, like a highlight, rather than a separate flashcard app inside this one.
 
-- **A passage** is verses `first..=last` of one chapter, keyed by canonical reference as highlights
-  are. The translation it was learnt in is kept, but a recall uses the translation being read, so
-  nothing switches under you. Memorising depends on exact wording, so this is open to revisiting.
+- **A passage** is verses `first..=last` within one book (including across chapters), keyed by
+  canonical reference as highlights are. The translation it was learnt in is kept, but a recall
+  uses the translation being read, so nothing switches under you. Memorising depends on exact
+  wording, so this is open to revisiting.
   A translation that lacks any of the passage (the WEB leaves out Luke 17:36) can't grade it, since
   a grade schedules all of it: the recall offers Skip, which leaves it due. Parallel columns wait
   while recalling, so another translation can't give the passage away.

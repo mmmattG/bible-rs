@@ -278,7 +278,8 @@ pub struct VerseMarks {
     pub highlight: Option<HighlightColor>,
     pub note: bool,
     pub bookmark: bool,
-    /// The first verse of a passage being memorised.
+    /// The first verse in this chapter of a passage being memorised: where it starts, or the
+    /// chapter's first verse for one that runs on from the chapter before.
     pub memorised: bool,
 }
 
@@ -319,9 +320,14 @@ pub enum ExportFormat {
 pub struct MemorisedPassage {
     pub first: VerseRef,
     pub last: VerseRef,
+    /// The chapter of its first verse.
     pub chapter_index: u16,
-    /// "John 3:16" or "John 3:16–18".
+    /// The chapter of its last verse: `chapter_index` unless it runs on into later chapters.
+    pub last_chapter_index: u16,
+    /// "John 3:16", "John 3:16–18" or "Isaiah 52:13–53:12".
     pub reference: String,
+    /// The reference without the book: "3:16", "3:16–18" or "52:13–53:12".
+    pub chapter_and_verses: String,
     /// The translation it is learnt in.
     pub translation: String,
     /// Unix seconds when this version was added: with its range and translation, it tells it
@@ -347,7 +353,9 @@ impl MemorisedPassage {
             first: m.first.into(),
             last: m.last.into(),
             chapter_index: m.first.chapter_idx().0,
+            last_chapter_index: m.last.chapter_idx().0,
             reference: m.reference(),
+            chapter_and_verses: m.chapter_and_verses(),
             translation: m.translation.clone(),
             created: m.created,
             version: m.version,
@@ -959,6 +967,7 @@ impl Bible {
             _ => (1..=c.kjv_verses()).collect(),
         };
         let study = self.study();
+        let first_number = numbers.first().copied();
         numbers
             .into_iter()
             .filter_map(|n| {
@@ -968,7 +977,9 @@ impl Bible {
                     highlight: study.highlight(r).map(Into::into),
                     note: study.note(r).is_some(),
                     bookmark: study.is_bookmarked(r),
-                    memorised: study.memorised_at(r).is_some_and(|m| m.first == r),
+                    memorised: study.memorised_at(r).is_some_and(|m| {
+                        m.first == r || (m.first.chapter_idx() < c && Some(n) == first_number)
+                    }),
                 };
                 (marks.highlight.is_some() || marks.note || marks.bookmark || marks.memorised)
                     .then_some(marks)
@@ -1062,7 +1073,8 @@ impl Bible {
         })
     }
 
-    /// Starts memorising verses `first..=last` of one chapter as `translation` has them.
+    /// Starts memorising verses `first..=last` of one book, perhaps across chapters, as
+    /// `translation` has them.
     pub fn memorise(&self, first: VerseRef, last: VerseRef, translation: String) -> Result<(), BibleError> {
         Ok(self.study().memorise(first.core()?, last.core()?, &translation)?)
     }
@@ -1088,15 +1100,20 @@ impl Bible {
             .collect()
     }
 
-    /// Whether `translation` has all of a passage, so recalling it there tests all of it.
+    /// Whether `translation` has all of a passage, in every chapter it spans, so recalling it
+    /// there tests all of it.
     pub fn has_passage(&self, translation: String, passage: MemorisedPassage) -> bool {
-        let c = ChapterIdx(passage.chapter_index.min(CHAPTER_COUNT as u16 - 1));
-        match self.library().chapter(&translation, c) {
-            Chapter::Ready(t) => t.has_passage(c, passage.first.verse, passage.last.verse),
+        let (Ok(first), Ok(last)) = (passage.first.core(), passage.last.core()) else { return false };
+        if first.book != last.book || last < first {
+            return false;
+        }
+        let library = self.library();
+        first.chapter_idx().through(last.chapter_idx()).all(|c| match library.chapter(&translation, c) {
+            Chapter::Ready(t) => t.has_verse_range_in(c, first, last),
             // An online chapter still on its way: the reader finds out when it arrives.
             Chapter::Pending => true,
             _ => false,
-        }
+        })
     }
 
     /// Records a recall of the passage that starts at `first`, with first letters as hints or

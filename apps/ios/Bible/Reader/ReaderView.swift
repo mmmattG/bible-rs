@@ -19,10 +19,26 @@ protocol ReaderViewDelegate: AnyObject {
     func reader(_ reader: ReaderView, didChangeChapterStatus status: ChapterStatus)
 }
 
-/// Verses picked in one chapter.
-struct VerseSelection: Equatable {
+/// A verse picked in the reader, by chapter index (0 = Genesis 1) and verse number.
+struct SelectedVerse: Hashable, Comparable {
     var chapter: Int
-    var verses: Set<Int>
+    var verse: Int
+
+    static func < (a: SelectedVerse, b: SelectedVerse) -> Bool {
+        (a.chapter, a.verse) < (b.chapter, b.verse)
+    }
+}
+
+/// Verses picked in one book, in any of its chapters.
+struct VerseSelection: Equatable {
+    var book: UInt8
+    var verses: Set<SelectedVerse>
+
+    func verses(in chapter: Int) -> Set<Int> {
+        Set(verses.filter { $0.chapter == chapter }.map(\.verse))
+    }
+
+    var chapters: [Int] { Set(verses.map(\.chapter)).sorted() }
 }
 
 /// Where the reader gets a chapter's text (in the current translation and options) and its
@@ -131,6 +147,8 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
     /// chapter beyond each end of the window is typeset here before it's needed.
     private let typesetQueue = DispatchQueue(label: "dev.bible-rs.ios.typeset", qos: .userInitiated)
     private var ahead: [Int: ChapterLayout] = [:]
+    /// Chapters of a passage being recalled that aren't placed yet.
+    private var recallAhead: [Int: ChapterLayout] = [:]
     private var queued: Set<Int> = []
     /// Bumped when text, type or marks change, so work queued before is thrown away.
     private var generation = 0
@@ -345,6 +363,8 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
     }
 
     private func typeset(_ index: Int, _ style: Typography) -> ChapterLayout {
+        // Typeset for the recall before it was placed, so the recall stays bound to it.
+        if let layout = recallAhead.removeValue(forKey: index), layout.typography == style { return layout }
         if let layout = ahead.removeValue(forKey: index), layout.typography == style { return layout }
         let versionBefore = source?.onlineVersion() ?? 0
         let layout = ChapterSource.typeset(source, index, style)
@@ -355,7 +375,9 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
     }
 
     private func notifyIfPending() {
-        guard placed.contains(where: { $0.layout.content.status == .pending }) else {
+        let hasPending = placed.contains(where: { $0.layout.content.status == .pending })
+            || recallAhead.values.contains(where: { $0.content.status == .pending })
+        guard hasPending else {
             pendingOnlineSince = nil
             return
         }
@@ -387,6 +409,7 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
     private func discardAhead() {
         generation += 1
         ahead.removeAll()
+        recallAhead.removeAll()
         queued.removeAll()
     }
 
@@ -510,9 +533,9 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         for p in placed where p.maxY > area.minY && p.y < area.maxY {
             ctx.saveGState()
             ctx.translateBy(x: 0, y: p.y - tile.frame.minY)
-            let selected = selection?.chapter == p.layout.index ? selection?.verses ?? [] : []
+            let selected = selection?.verses(in: p.layout.index) ?? []
             var decorations = ChapterLayout.Decorations(theme: theme, selected: selected)
-            if let recall, recall.layout === p.layout {
+            if let recall, recall.isBound(to: p.layout) {
                 decorations.recall = recall
             } else if recall != nil || recallRequest != nil {
                 decorations.dimmed = true
@@ -678,6 +701,7 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
     private func endRecall() {
         recall = nil
         recallRequest = nil
+        recallAhead.removeAll()
         recallStatus = nil
         recallPan.isEnabled = false
         recallLink?.invalidate()
@@ -688,15 +712,20 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         UIAccessibility.post(notification: .layoutChanged, argument: nil)
     }
 
-    /// Makes the recall once its chapter is placed, and reads it again from a new layout.
+    /// Makes the recall once any of its chapters is placed, and reads it again from new layouts.
     private func bindRecall() {
-        let chapter = Int(recall?.passage.chapterIndex ?? recallRequest?.passage.chapterIndex ?? 0)
-        guard recall != nil || recallRequest != nil,
-            let p = placed.first(where: { $0.layout.index == chapter })
+        guard let passage = recall?.passage ?? recallRequest?.passage,
+            placed.contains(where: {
+                $0.layout.index >= Int(passage.chapterIndex) && $0.layout.index <= Int(passage.lastChapterIndex)
+            }),
+            let layouts = recallLayouts(passage)
         else { return }
         if let request = recallRequest {
-            if p.layout.content.status == .pending { return }
-            if !request.whole || p.layout.content.status != .ready {
+            if layouts.values.contains(where: { $0.content.status == .pending }) {
+                notifyIfPending()
+                return
+            }
+            if !request.whole || layouts.values.contains(where: { $0.content.status != .ready }) {
                 // Stay bound to this id so setRecall does not restart an unavailable passage.
                 let status = RecallStatus(unavailable: true)
                 if recallStatus != status {
@@ -706,7 +735,7 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
                 return
             }
             recallRequest = nil
-            recall = RecallSession(passage: request.passage, layout: p.layout, letters: request.letters)
+            recall = RecallSession(passage: request.passage, layouts: layouts, letters: request.letters)
             if recall == nil {
                 let status = RecallStatus(unavailable: true)
                 if recallStatus != status {
@@ -723,12 +752,29 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
                 }
             #endif
             redrawTiles()
-        } else if let recall, recall.layout !== p.layout {
-            recall.rebind(to: p.layout)
-        } else {
+        } else if recall?.rebind(to: layouts) != true {
             return
         }
         refreshRecall()
+    }
+
+    /// Every chapter the passage spans, as placed, or typeset here for those not placed yet (a
+    /// passage running on below the window), so the whole of it can be recalled.
+    private func recallLayouts(_ passage: MemorisedPassage) -> [Int: ChapterLayout]? {
+        guard let style = effectiveStyle else { return nil }
+        var layouts: [Int: ChapterLayout] = [:]
+        for c in Int(passage.chapterIndex)...Int(passage.lastChapterIndex) {
+            if let p = placed.first(where: { $0.layout.index == c }) {
+                layouts[c] = p.layout
+            } else if let layout = recallAhead[c], layout.typography == style, layout.content.status != .pending {
+                layouts[c] = layout
+            } else {
+                let layout = typeset(c, style)
+                recallAhead[c] = layout
+                layouts[c] = layout
+            }
+        }
+        return layouts
     }
 
     private func showNextWord() {
@@ -867,10 +913,7 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
                     e.accessibilityHint = "\(reference). Double-tap to select."
                     // Recalling, VoiceOver doesn't give the passage away: double-tap shows it word by
                     // word, as a tap does.
-                    if let recall, !recall.status.done,
-                        recall.passage.chapterIndex == layout.index,
-                        (Int(recall.passage.first.verse)...Int(recall.passage.last.verse)).contains(top.verse)
-                    {
+                    if let recall, !recall.status.done, recall.contains(chapter: layout.index, verse: top.verse) {
                         e.accessibilityLabel = "\(top.verse). Hidden while recalling"
                         e.accessibilityHint = "Double-tap to show the next word."
                     }

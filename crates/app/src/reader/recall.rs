@@ -1,5 +1,6 @@
-//! Recalling a memorised passage in place: the reader dims the chapter around it and hides the
-//! passage's words, which a horizontal drag (or a two-finger swipe) reveals phrase by phrase.
+//! Recalling a memorised passage in place: the reader dims the text around it (in every chapter
+//! it spans) and hides the passage's words, which a horizontal drag (or a two-finger swipe)
+//! reveals phrase by phrase.
 //!
 //! The text is typeset as for reading and never moves: hiding a word only changes its glyphs'
 //! colour, so each block's galley is painted again with its glyphs faded by how far the reveal
@@ -7,6 +8,7 @@
 
 use std::sync::Arc;
 
+use bible_core::books::{ChapterIdx, VerseRef};
 use bible_core::library::{Chapter, Library};
 use bible_core::memory::{Grade, Memorised, Reveal};
 use eframe::egui::{Color32, Id, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
@@ -37,8 +39,9 @@ pub enum Step {
 struct Built {
     translation: String,
     reveal: Reveal,
-    /// The passage's verses in this translation: global verse index and number.
-    verses: Vec<(u32, u8)>,
+    /// The passage's verses in this translation: chapter and verse index (online translations
+    /// count each chapter's verses from 0).
+    verses: Vec<(ChapterIdx, u32)>,
 }
 
 pub struct Recall {
@@ -56,6 +59,8 @@ pub struct Recall {
     velocity: f32,
     target: Option<f32>,
     built: Option<Built>,
+    /// Chapters already fetched while waiting for the rest of an online cross-chapter passage.
+    pending: Option<(String, Vec<Option<Arc<bible_core::model::Translation>>>)>,
     /// A drag under way: where the reveal and the pointer were when it began.
     drag: Option<(f32, f32)>,
     /// When the last two-finger swipe moved the reveal.
@@ -78,42 +83,67 @@ impl Recall {
             velocity: 0.0,
             target: None,
             built: None,
+            pending: None,
             unavailable: false,
             drag: None,
             swiped_at: None,
         }
     }
 
-    /// Makes the reveal for the passage as `translation` has it, once its chapter has loaded.
+    /// Makes the reveal for the passage as `translation` has it, once its chapters have loaded.
     pub fn build(&mut self, library: &Library, translation: &str) {
         match self.built.as_ref().map(|b| b.translation == translation) {
             Some(true) => return,
             // Another translation's words: the reveal starts the passage over.
             Some(false) => {
                 self.built = None;
+                self.pending = None;
                 self.position = 0.0;
                 self.velocity = 0.0;
                 self.target = None;
             }
             None => {}
         }
-        let chapter = self.passage.first.chapter_idx();
-        let (first, last) = (self.passage.first.verse, self.passage.last.verse);
-        let t = match library.chapter(translation, chapter) {
-            Chapter::Ready(t) => t,
-            Chapter::Pending => return,
-            _ => {
-                self.unavailable = true;
-                return;
+        let (first, last) = (self.passage.first, self.passage.last);
+        let range: Vec<ChapterIdx> = first.chapter_idx().through(last.chapter_idx()).collect();
+        if self.pending.as_ref().is_none_or(|(id, slots)| id != translation || slots.len() != range.len()) {
+            self.pending = Some((translation.to_string(), vec![None; range.len()]));
+        }
+        let slots = &mut self.pending.as_mut().unwrap().1;
+        let mut waiting = false;
+        for (slot, &c) in slots.iter_mut().zip(&range) {
+            if slot.is_some() {
+                continue;
             }
-        };
-        // Only all of it: a grade from part of the passage would schedule the whole.
-        self.unavailable = !t.has_passage(chapter, first, last);
+            match library.chapter(translation, c) {
+                // Only all of it: a grade from part of the passage would schedule the whole.
+                Chapter::Ready(t) if t.has_verse_range_in(c, first, last) => *slot = Some(t),
+                Chapter::Pending => waiting = true,
+                _ => {
+                    self.pending = None;
+                    self.unavailable = true;
+                    return;
+                }
+            }
+        }
+        if waiting {
+            return;
+        }
+        let chapters: Vec<_> = self.pending.take().unwrap().1.into_iter().flatten().collect();
+        self.unavailable = chapters.len() != range.len() || chapters.is_empty();
         if self.unavailable {
             return;
         }
-        let views: Vec<_> = t.verses_in(chapter).filter(|v| (first..=last).contains(&v.number)).collect();
-        let verses = views.iter().map(|v| (v.index, v.number)).collect();
+        let views: Vec<_> = chapters
+            .iter()
+            .zip(&range)
+            .flat_map(|(t, &c)| {
+                let from = if c == first.chapter_idx() { first.verse } else { 1 };
+                let to = if c == last.chapter_idx() { last.verse } else { u8::MAX };
+                t.verses_in(c).filter(move |v| (from..=to).contains(&v.number))
+            })
+            .collect();
+        let verses = views.iter().map(|v| (v.chapter, v.index)).collect();
         let reveal = Reveal::of_verses(&views, SOFT);
         self.position = self.position.min(reveal.end);
         self.built = Some(Built { translation: translation.to_string(), reveal, verses });
@@ -154,14 +184,14 @@ impl Recall {
         self.reveal().is_some_and(|r| r.is_done(self.shown()))
     }
 
-    /// Whether verse `number` of the passage's chapter is in it.
-    pub fn contains(&self, number: u8) -> bool {
-        (self.passage.first.verse..=self.passage.last.verse).contains(&number)
+    /// Whether verse `number` of chapter `c` is in the passage.
+    pub fn contains(&self, c: ChapterIdx, number: u8) -> bool {
+        self.passage.contains(VerseRef::new(c.book(), c.chapter(), number))
     }
 
-    /// The reveal's index of a verse, by global verse index.
-    fn verse_slot(&self, index: u32) -> Option<usize> {
-        self.built.as_ref()?.verses.iter().position(|(i, _)| *i == index)
+    /// The reveal's index of a verse of chapter `c`, by its verse index.
+    fn verse_slot(&self, c: ChapterIdx, index: u32) -> Option<usize> {
+        self.built.as_ref()?.verses.iter().position(|v| *v == (c, index))
     }
 
     fn animate_to(&mut self, target: f32) {
@@ -276,9 +306,17 @@ impl Recall {
         true
     }
 
-    /// Paints a block of verse text holding some of the passage: its words faded by the reveal
-    /// (first letters as hints, with [`Recall::letters`]), and the rest of the chapter dimmed.
-    pub fn paint_block(&self, painter: &Painter, block: &Block, at: Pos2, p: &Palette, em: f32) {
+    /// Paints a block of chapter `c`'s verse text holding some of the passage: its words faded by
+    /// the reveal (first letters as hints, with [`Recall::letters`]), and the rest dimmed.
+    pub fn paint_block(
+        &self,
+        painter: &Painter,
+        c: ChapterIdx,
+        block: &Block,
+        at: Pos2,
+        p: &Palette,
+        em: f32,
+    ) {
         let letters = self.letters;
         let Some(b) = &self.built else {
             paint_dimmed(painter, at, &block.galley, p.ink);
@@ -302,7 +340,7 @@ impl Recall {
                     .find(|run| (run.at..run.at + run.len).contains(&ch))
                     .map(|run| (run.verse, run.offset + ch - run.at));
                 let look = match text {
-                    Some((verse, offset)) => match self.verse_slot(verse) {
+                    Some((verse, offset)) => match self.verse_slot(c, verse) {
                         Some(slot) => match r.places[slot].get(offset).copied().flatten() {
                             Some(place) => {
                                 Look::Reveal(r.amount(place, shown), r.first_letters[slot][offset])
@@ -312,7 +350,7 @@ impl Recall {
                         None => Look::Dim,
                     },
                     // A verse number, or a space the layout added.
-                    None => match block.verse_at_char(ch).and_then(|v| self.verse_slot(v)) {
+                    None => match block.verse_at_char(ch).and_then(|v| self.verse_slot(c, v)) {
                         Some(_) => Look::Full,
                         None => Look::Dim,
                     },

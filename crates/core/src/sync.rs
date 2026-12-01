@@ -376,6 +376,10 @@ pub struct MemoryChange {
     pub verse: VerseKey,
     #[serde(default)]
     pub last_verse: u8,
+    /// Chapter of the passage's last verse when it ends in another chapter than it starts; 0
+    /// (absent in older files) when it ends in its first verse's chapter.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub last_chapter: u8,
     #[serde(default)]
     pub translation: String,
     /// Unix seconds.
@@ -540,7 +544,7 @@ fn is_zero(n: &i64) -> bool {
     *n == 0
 }
 
-fn is_zero_u8(n: &u8) -> bool {
+pub(crate) fn is_zero_u8(n: &u8) -> bool {
     *n == 0
 }
 

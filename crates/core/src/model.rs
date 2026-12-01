@@ -347,6 +347,44 @@ impl Translation {
         (first..=last).all(|n| inside.iter().any(|v| (v.number..=v.number_end).contains(&n)))
     }
 
+    /// Whether the translation has all of verses `first..=last` of one book, chapter by chapter
+    /// as [`has_passage`](Self::has_passage) checks one: from `first` to the end of its chapter,
+    /// every verse of the chapters between, and the start of `last`'s chapter up to it.
+    pub fn has_verse_range(&self, first: VerseRef, last: VerseRef) -> bool {
+        first.book == last.book
+            && first <= last
+            && first
+                .chapter_idx()
+                .through(last.chapter_idx())
+                .all(|c| self.has_verse_range_in(c, first, last))
+    }
+
+    /// Whether chapter `c` has all of the verses of `first..=last` that fall in it (see
+    /// [`has_verse_range`](Self::has_verse_range)), for a translation whose chapters arrive one by
+    /// one.
+    pub fn has_verse_range_in(&self, c: ChapterIdx, first: VerseRef, last: VerseRef) -> bool {
+        let from = if c == first.chapter_idx() { first.verse } else { 1 };
+        let to = if c == last.chapter_idx() { last.verse } else { self.last_verse(c) };
+        self.has_chapter(c) && from <= to && self.has_passage(c, from, to)
+    }
+
+    /// The verses of `first..=last` (one book) in order, chapter by chapter: those that start
+    /// within the range, as [`has_verse_range`](Self::has_verse_range) counts them.
+    pub fn verses_in_range(&self, first: VerseRef, last: VerseRef) -> Vec<VerseView<'_>> {
+        if first.book != last.book {
+            return Vec::new();
+        }
+        first
+            .chapter_idx()
+            .through(last.chapter_idx())
+            .flat_map(|c| {
+                let from = if c == first.chapter_idx() { first.verse } else { 1 };
+                let to = if c == last.chapter_idx() { last.verse } else { u8::MAX };
+                self.verses_in(c).filter(move |v| (from..=to).contains(&v.number))
+            })
+            .collect()
+    }
+
     pub fn verse_view(&self, index: u32) -> Option<VerseView<'_>> {
         if index as usize >= self.verses.len() {
             return None;
@@ -893,5 +931,50 @@ mod tests {
         // Verse 3 is only in the bridge that starts at 2.
         assert!(!t.has_passage(c, 3, 3));
         assert!(!t.has_passage(ChapterIdx(1), 1, 1));
+    }
+
+    /// Genesis 1 has verses 1, 2–3 and 4; Genesis 2 has 1 and 3–4; Genesis 4 has 1.
+    fn three_chapters() -> Translation {
+        let mut b = TranslationBuilder::new(meta());
+        b.begin_book(BookId(0));
+        for (chapter, verses) in [(1, &[(1, 1), (2, 3), (4, 4)][..]), (2, &[(1, 1), (3, 4)]), (4, &[(1, 1)])]
+        {
+            b.begin_chapter(chapter);
+            for &(n, end) in verses {
+                b.begin_verse(n, end);
+                b.text(&format!("{chapter}:{n}"));
+            }
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn a_verse_range_needs_every_verse_of_every_chapter_it_spans() {
+        let t = three_chapters();
+        let v = |c, n| VerseRef::new(BookId(0), c, n);
+        assert!(t.has_verse_range(v(1, 1), v(1, 3)), "one chapter, as has_passage");
+        assert!(!t.has_verse_range(v(1, 3), v(1, 4)), "1:3 is only in the bridge that starts at 1:2");
+        assert!(t.has_verse_range(v(1, 4), v(2, 1)), "the end of one chapter and the start of the next");
+        assert!(t.has_verse_range(v(1, 2), v(2, 1)));
+        assert!(!t.has_verse_range(v(1, 3), v(2, 1)), "1:3 is only in the bridge that starts at 1:2");
+        assert!(!t.has_verse_range(v(1, 4), v(2, 3)), "2:2 is missing");
+        assert!(!t.has_verse_range(v(1, 5), v(2, 1)), "1:5 isn't there");
+        assert!(!t.has_verse_range(v(2, 3), v(4, 1)), "chapter 3 is missing");
+        assert!(!t.has_verse_range(v(2, 1), v(1, 4)), "backwards");
+        assert!(!t.has_verse_range(v(1, 4), VerseRef::new(BookId(1), 1, 1)), "another book");
+        assert!(t.has_verse_range_in(ChapterIdx(1), v(1, 4), v(2, 1)));
+        assert!(!t.has_verse_range_in(ChapterIdx(1), v(1, 4), v(2, 3)));
+    }
+
+    #[test]
+    fn verses_in_a_range_run_across_chapters_in_order() {
+        let t = three_chapters();
+        let v = |c, n| VerseRef::new(BookId(0), c, n);
+        let texts = |first, last| t.verses_in_range(first, last).iter().map(|v| v.text).collect::<Vec<_>>();
+        assert_eq!(texts(v(1, 2), v(2, 3)), ["1:2", "1:4", "2:1", "2:3"]);
+        assert_eq!(texts(v(1, 1), v(1, 2)), ["1:1", "1:2"]);
+        assert_eq!(texts(v(1, 4), v(4, 1)), ["1:4", "2:1", "2:3", "4:1"]);
+        assert!(texts(v(2, 1), v(1, 4)).is_empty());
+        assert!(t.verses_in_range(v(1, 1), VerseRef::new(BookId(1), 1, 1)).is_empty());
     }
 }

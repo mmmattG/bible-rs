@@ -39,12 +39,6 @@ extension MemoryFluency {
 }
 
 extension MemorisedPassage {
-    /// "3:16" or "3:16–18": the reference without its book.
-    var chapterAndVerses: String {
-        let start = "\(first.chapter):\(first.verse)"
-        return first.verse == last.verse ? start : "\(start)–\(last.verse)"
-    }
-
     /// "Again" after a miss, "New" before its first recall.
     var stateLabel: String? {
         if relearning { return "Again" }

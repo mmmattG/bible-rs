@@ -351,6 +351,56 @@ final class BibleUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 3))
     }
 
+    func testMemorisesAndRecallsAcrossAChapterBoundary() {
+        reference.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.tap()
+        field.typeText("gen 1:31\n")
+        expectChapter("Genesis 1")
+        let end = verse("Genesis 1:31")
+        let start = verse("Genesis 2:1")
+        XCTAssertTrue(end.waitForExistence(timeout: 3))
+        XCTAssertTrue(start.waitForExistence(timeout: 3))
+        end.tap()
+        let clear = app.buttons["Clear selection"]
+        if !clear.waitForExistence(timeout: 2) { end.tap() }
+        XCTAssertTrue(clear.waitForExistence(timeout: 3))
+        start.tap()
+        XCTAssertTrue(app.staticTexts["Genesis 1:31–2:1"].waitForExistence(timeout: 3), "one passage across the chapters")
+        app.selectionAction("Memorise").tap()
+        let saved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: clear)
+        XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 3), .completed)
+
+        openMemory()
+        let row = app.buttons["memory-Genesis 1:31–2:1"]
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        XCTAssertEqual(row.label, "Genesis 1:31–2:1")
+        let bibleOrder = app.segmentedControls.buttons["Bible order"]
+        bibleOrder.tap()
+        // A tap while Memory still slides in is lost.
+        if !app.buttons["practise-Genesis"].waitForExistence(timeout: 2) { bibleOrder.tap() }
+        XCTAssertTrue(app.buttons["practise-Genesis"].waitForExistence(timeout: 3))
+        XCTAssertTrue(row.staticTexts["1:31–2:1"].exists, "listed under Genesis by chapter and verses")
+        app.segmentedControls.buttons["Priority"].tap()
+
+        row.tap()
+        XCTAssertTrue(app.staticTexts["Genesis 1:31–2:1"].waitForExistence(timeout: 3))
+        XCTAssertTrue(verse("Genesis 2:1").waitForExistence(timeout: 3))
+        XCTAssertTrue(verse("Genesis 2:1").label.contains("Hidden while recalling"), "the next chapter is hidden too")
+        XCTAssertFalse(verse("Genesis 2:2").label.contains("Hidden while recalling"), "only the passage")
+        verse("Genesis 1:31").tap()
+        XCTAssertTrue(app.staticTexts["Tap for the next word"].waitForExistence(timeout: 3))
+        revealRecall()
+        let good = app.buttons["grade-Good"]
+        XCTAssertTrue(good.waitForExistence(timeout: 3), "revealed on into Genesis 2")
+        XCTAssertTrue(verse("Genesis 2:1").label.contains("the heavens and the earth were finished"))
+        good.tap()
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 3))
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        XCTAssertTrue((row.value as? String ?? "").hasPrefix("Steady"), "graded as one passage")
+    }
+
     private func chooseHints(_ choice: String) {
         app.buttons["recall-hints"].tap()
         let item = app.buttons[choice]

@@ -753,7 +753,9 @@ impl BibleApp {
         self.reader.set_selection(None);
         let (first, last) = (m.first, m.last);
         self.reader.recall = Some(crate::reader::recall::Recall::new(m, i));
-        self.reader.jump_centered(first.chapter_idx(), first.verse, last.verse, false);
+        // A passage running on into the next chapter: as much of it as fits, from its start.
+        let end = if last.chapter == first.chapter { last.verse } else { u8::MAX };
+        self.reader.jump_centered(first.chapter_idx(), first.verse, end, false);
     }
 
     /// Recalls the session's passage `i`, or past its last, ends the session.
@@ -787,15 +789,25 @@ impl BibleApp {
 
     /// The colour all of the selection has (the chosen words, else the selected verses whole).
     fn selection_color(&self) -> Option<HighlightColor> {
-        let (span, id) = match self.reader.text_span() {
-            Some((span, id)) => (span, id.to_string()),
-            None => {
-                let refs = self.reader.selected_refs();
-                (TextSpan::verses(*refs.first()?, *refs.last()?), self.settings.translation.clone())
+        if let Some((span, id)) = self.reader.text_span() {
+            let t = self.chapter_text(id, span.first.chapter_idx());
+            return self
+                .study
+                .span_color(&span, |r| t.as_ref().and_then(|t| t.find(r)).map(|v| v.text.to_string()));
+        }
+        // Verse by verse, as the selection may run across chapters.
+        let id = &self.settings.translation;
+        let mut color = None;
+        for r in self.reader.selected_refs() {
+            let t = self.chapter_text(id, r.chapter_idx());
+            let text = |r: VerseRef| t.as_ref().and_then(|t| t.find(r)).map(|v| v.text.to_string());
+            let c = self.study.span_color(&TextSpan::verses(r, r), text)?;
+            if color.is_some_and(|k| k != c) {
+                return None;
             }
-        };
-        let t = self.chapter_text(&id, span.first.chapter_idx());
-        self.study.span_color(&span, |r| t.as_ref().and_then(|t| t.find(r)).map(|v| v.text.to_string()))
+            color = Some(c);
+        }
+        color
     }
 
     fn selection_or_location(&self) -> Vec<VerseRef> {
@@ -978,9 +990,6 @@ impl BibleApp {
             Action::Memorise | Action::StopMemorising => {
                 let refs = self.selection_or_location();
                 let (first, last) = (refs[0], *refs.last().unwrap_or(&refs[0]));
-                let reference = |a: VerseRef, b: VerseRef| {
-                    if a == b { a.to_string() } else { format!("{a}–{}", b.verse) }
-                };
                 // Passages the selection touches are never reset. Stopping deletes their history,
                 // so only the verse menu's Stop Memorising does it, never a stray M.
                 let memorised: Vec<_> = self.study.memorised_in(first, last).into_iter().cloned().collect();
@@ -991,10 +1000,10 @@ impl BibleApp {
                         .try_for_each(|m| self.study.forget(m.first))
                         .map(|()| format!("Stopped memorising {names}")),
                     (_, false) => Ok(format!("Already memorising {names}")),
-                    (_, true) => self
-                        .study
-                        .memorise(first, last, &self.settings.translation)
-                        .map(|()| format!("Memorising {}", reference(first, last))),
+                    (_, true) => self.study.memorise(first, last, &self.settings.translation).map(|()| {
+                        let name = self.study.memorised_at(first).map(|m| m.reference()).unwrap_or_default();
+                        format!("Memorising {name}")
+                    }),
                 };
                 match result {
                     Ok(msg) => self.toast_keyed(ctx, format!("memorise {first}"), msg),
