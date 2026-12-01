@@ -37,8 +37,8 @@ sips -g hasAlpha "$ICON" | grep -q 'hasAlpha: no' || die "$ICON has an alpha cha
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || die "BUILD_NUMBER '$BUILD_NUMBER' must be a positive integer"
 
-step "Rust core and Xcode project"
-BUILD_NUMBER="$BUILD_NUMBER" "$ROOT/scripts/build-ios.sh" --framework >/dev/null
+step "Rust core (device-only) and Xcode project"
+BUILD_NUMBER="$BUILD_NUMBER" "$ROOT/scripts/build-ios.sh" --framework --device >/dev/null
 
 VERSION="${VERSION_OVERRIDE:-$(sed -n 's/^MARKETING_VERSION = //p' apps/ios/Generated/Version.xcconfig)}"
 [[ -n "$VERSION" ]] || die "could not determine MARKETING_VERSION"

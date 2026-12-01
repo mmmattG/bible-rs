@@ -37,11 +37,14 @@ on:
         default: main
         type: string
       runner:
-        description: "macOS GitHub Actions runner label"
+        description: "macOS runner ('auto' uses Blacksmith if vars.USE_BLACKSMITH=true, else macos-latest)"
         required: false
-        default: macos-latest
+        default: auto
         type: choice
         options:
+          - auto
+          - blacksmith-6vcpu-macos-latest
+          - blacksmith-6vcpu-macos-15
           - macos-latest
           - macos-15
           - macos-15-intel
@@ -62,7 +65,7 @@ env:
 jobs:
   sidestore:
     name: Build unsigned IPA, publish release & update source.json
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ (inputs.runner != '' && inputs.runner != 'auto') && inputs.runner || (vars.USE_BLACKSMITH == 'true' && 'blacksmith-6vcpu-macos-latest') || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +76,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios
 
       - uses: Swatinem/rust-cache@v2
 

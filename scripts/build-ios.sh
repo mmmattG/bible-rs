@@ -5,8 +5,9 @@
 #   scripts/build-ios.sh              # simulator build; needs no signing
 #   scripts/build-ios.sh --run        # …then install and launch it in a simulator
 #   scripts/build-ios.sh --test       # …then run the UI tests in a simulator
-#   scripts/build-ios.sh --device     # device build, signed if Config/Local.xcconfig names a team
-#   scripts/build-ios.sh --framework  # only the framework and project; then open apps/ios/Bible.xcodeproj
+#   scripts/build-ios.sh --device            # device build (skips simulator Rust slice), signed if Config/Local.xcconfig names a team
+#   scripts/build-ios.sh --framework         # only the framework and project; then open apps/ios/Bible.xcodeproj
+#   scripts/build-ios.sh --framework --device # device-only framework and project (used for IPA archiving)
 #
 #   SIMULATOR="iPhone 17 Pro"  the simulator to use (default: one of its own, "Bible iPhone")
 #   TESTS="BibleUITests/testSwitchesTranslation Screenshots"  only these tests
@@ -58,9 +59,17 @@ fi
 # iOS.
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
-# The core as a static library per platform. Apple Silicon simulators only: an Intel Mac would
-# need x86_64-apple-ios too, lipo'd into the simulator slice.
-TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim)
+# The core as a static library per platform. Device-only builds (`--device`, including
+# `--framework --device`) skip the simulator slice to halve Rust release + LTO build time.
+# Apple Silicon simulators only: an Intel Mac would need x86_64-apple-ios too, lipo'd into
+# the simulator slice.
+if [[ "$DEVICE" == 1 ]]; then
+  TARGETS=(aarch64-apple-ios)
+  BINDGEN_LIB="target/aarch64-apple-ios/release/libbible_ffi.a"
+else
+  TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim)
+  BINDGEN_LIB="target/aarch64-apple-ios-sim/release/libbible_ffi.a"
+fi
 rustup target add "${TARGETS[@]}" >/dev/null 2>&1 || rustup target add "${TARGETS[@]}"
 for target in "${TARGETS[@]}"; do
   cargo rustc --quiet --release -p bible-ffi --lib --target "$target" --crate-type staticlib
@@ -78,7 +87,7 @@ mkdir -p "$GENERATED"
 BINDINGS="$(mktemp -d)"
 trap 'rm -rf "$BINDINGS"' EXIT
 cargo run --quiet -p bible-ffi --features bindgen --bin uniffi-bindgen -- \
-  generate --library "target/aarch64-apple-ios-sim/release/libbible_ffi.a" \
+  generate --library "$BINDGEN_LIB" \
   --language swift --out-dir "$BINDINGS"
 cp "$BINDINGS/bible_ffi.swift" "$GENERATED/BibleFFI.swift"
 mkdir -p "$BINDINGS/include"
@@ -86,9 +95,12 @@ cp "$BINDINGS/bible_ffiFFI.h" "$BINDINGS/include/"
 cp "$BINDINGS/bible_ffiFFI.modulemap" "$BINDINGS/include/module.modulemap"
 
 rm -rf "$IOS/Frameworks/BibleFFI.xcframework"
+XCFRAMEWORK_ARGS=()
+for target in "${TARGETS[@]}"; do
+  XCFRAMEWORK_ARGS+=(-library "target/$target/release/libbible_ffi.a" -headers "$BINDINGS/include")
+done
 xcodebuild -quiet -create-xcframework \
-  -library target/aarch64-apple-ios/release/libbible_ffi.a -headers "$BINDINGS/include" \
-  -library target/aarch64-apple-ios-sim/release/libbible_ffi.a -headers "$BINDINGS/include" \
+  "${XCFRAMEWORK_ARGS[@]}" \
   -output "$IOS/Frameworks/BibleFFI.xcframework" >/dev/null
 
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
