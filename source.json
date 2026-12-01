@@ -21,11 +21,27 @@
       "iconURL": "https://raw.githubusercontent.com/mmmattG/bible-rs/main/apps/ios/Bible/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "#2D4A9E",
       "minOSVersion": "17.0",
-      "versions": [],
+      "versions": [
+        {
+          "version": "0.2.0",
+          "date": "2026-12-01T20:43:39Z",
+          "localizedDescription": "The first release of Bible for iPhone and iPad.\n\n\nCommit: Allow choosing macOS runner in SideStore workflow (4f353a1)",
+          "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b206/Bible-0.2.0-b206-unsigned.ipa",
+          "size": 11530509,
+          "minOSVersion": "17.0",
+          "buildVersion": "206",
+          "sha256": "c64d7bf03aa7a996fbc369c80491341fe45e84ef269f04004adf45b8adb39757"
+        }
+      ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {}
-      }
+      },
+      "version": "0.2.0",
+      "versionDate": "2026-12-01T20:43:39Z",
+      "versionDescription": "The first release of Bible for iPhone and iPad.\n\n\nCommit: Allow choosing macOS runner in SideStore workflow (4f353a1)",
+      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b206/Bible-0.2.0-b206-unsigned.ipa",
+      "size": 11530509
     }
   ],
   "news": []
