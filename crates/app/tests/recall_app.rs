@@ -1,19 +1,25 @@
 //! Memorising and recalling in the running app: a recall hides a memorised verse in place, a click
 //! reveals a word and a drag across the reader the rest, and Return grades it Good, scheduling it
-//! days on; M memorises the selected verse, and the verse menu stops it. A passage the translation
-//! doesn't have all of is skipped, parallel columns wait, and Back returns to the reading place.
+//! days on; M memorises the selected verse, and the verse menu stops it. The sidebar's Memory row
+//! opens the Memory page: suggested passages lead, a row recalls just its passage and returns, and
+//! Practise recalls the suggested ones in turn (or one book's, in Bible order). Each passage keeps
+//! its own hints. A passage the translation doesn't have all of is skipped, parallel columns wait,
+//! and Back returns to the page and reading place the recall began from.
 //! Its own test binary because it sets `BIBLE_RS_OFFSCREEN` (see `book_picker_app.rs`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx, VerseRef};
+use bible_core::memory::Grade;
 use bible_core::memory::interval_label;
-use bible_rs::app::{BibleApp, Startup, initialize, online_counter};
+use bible_rs::app::{BibleApp, History, Startup, initialize, online_counter};
+use bible_rs::pages::Page;
 use bible_rs::reader::TextPos;
 use bible_rs::theme;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 
 const JOHN: BookId = BookId(42);
 
@@ -72,9 +78,67 @@ fn text_at(h: &Harness<'_, BibleApp>, label: &str) -> Option<Pos2> {
     h.output().shapes.iter().find_map(|s| find(&s.shape, label))
 }
 
+/// Every text the app draws, and where.
+fn texts(h: &Harness<'_, BibleApp>) -> Vec<(String, Pos2)> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.visual_bounding_rect().center()))
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    h.output().shapes.iter().for_each(|s| collect(&s.shape, &mut out));
+    out
+}
+
+/// Whether the app draws a count like "1 of 2", or a grade with when it brings a passage back.
+fn shows_counts(h: &Harness<'_, BibleApp>) -> bool {
+    let numeric = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    texts(h).iter().any(|(t, _)| {
+        t.contains(" · ") || t.split_once(" of ").is_some_and(|(a, b)| numeric(a) && numeric(b))
+    })
+}
+
 fn key(h: &mut Harness<'_, BibleApp>, key: Key) {
     h.key_press(key);
     h.run_steps(2);
+}
+
+/// Clicks `label` on the open page.
+fn click_text(h: &mut Harness<'_, BibleApp>, label: &str) {
+    let at = text_at(h, label).unwrap_or_else(|| panic!("{label} on screen"));
+    click(h, at);
+    h.run_steps(30);
+}
+
+/// Opens the Memory page from the sidebar's row, which shows no count.
+fn open_memory(h: &mut Harness<'_, BibleApp>) {
+    h.state_mut().settings.sidebar_open = true;
+    h.run_steps(30);
+    let row = text_at(h, "Memory").expect("the sidebar's Memory row");
+    let sidebar = row.x..bible_rs::theme::metrics::SIDEBAR_WIDTH;
+    let badge = texts(h).into_iter().any(|(t, at)| {
+        (at.y - row.y).abs() < 4.0 && sidebar.contains(&at.x) && t.chars().all(|c| c.is_ascii_digit())
+    });
+    assert!(!badge, "the Memory row has no count");
+    click(h, row);
+    h.state_mut().settings.sidebar_open = false;
+    h.run_steps(30);
+    assert_eq!(h.state().pages.page, Page::Memory);
+}
+
+/// Reveals all of the passage being recalled.
+fn reveal(h: &mut Harness<'_, BibleApp>) {
+    let middle = Pos2::new(300.0, 450.0);
+    drag(h, middle, middle + vec2(1000.0, 0.0));
+    assert!(h.state().reader.recall.as_ref().expect("recalling").done());
+}
+
+fn recalling(h: &Harness<'_, BibleApp>) -> Option<VerseRef> {
+    h.state().reader.recall.as_ref().map(|r| r.passage.first)
 }
 
 #[test]
@@ -156,39 +220,36 @@ fn a_memorised_verse_is_recalled_in_place() {
     drag(&mut h, middle, middle + vec2(1000.0, 0.0));
     assert!(h.state().reader.recall.as_ref().unwrap().done());
 
-    // Return grades it Good and ends the session: a first Good comes back in two days.
+    // A new passage starts with first letters as hints; the bar shows no count, and once all of it
+    // shows, the four grades without when each brings it back.
+    let recall = h.state().reader.recall.as_ref().unwrap();
+    assert!(recall.letters && recall.used_hints(), "a new passage starts with hints");
+    assert!(!shows_counts(&h));
+    for grade in ["Again", "Hard", "Good", "Easy"] {
+        assert!(text_at(&h, grade).is_some(), "{grade} once all of it shows");
+    }
+
+    // Return grades it Good, with the hints it showed, and goes back to where you were reading.
     key(&mut h, Key::Enter);
-    assert!(h.state().reader.recall.is_none(), "the only passage due is done");
+    h.run_steps(30);
+    assert!(h.state().reader.recall.is_none(), "the only passage suggested is done");
+    assert_eq!(h.state().pages.page, Page::Reader);
+    assert_eq!(h.state().reader.location, (c, 1), "where the demo was reading");
     let m = h.state().study.memorised_at(v16).unwrap().clone();
     assert_eq!(m.schedule.reps, 1);
     assert_eq!(interval_label(bible_core::study::now(), m.schedule.due), "2 days");
-    assert!(h.state().study.due(bible_core::study::now()).is_empty(), "it waits days now");
-
-    // With nothing due, recalling practises early; Again brings it back in the same session.
-    h.state_mut().settings.sidebar_open = true;
-    h.run_steps(30);
-    let row = text_at(&h, "Memory").expect("the sidebar's Memory row");
-    click(&mut h, row);
-    h.state_mut().settings.sidebar_open = false;
-    h.run_steps(30);
-    let recall = h.state().reader.recall.as_ref().expect("practising early");
-    assert_eq!((recall.passage.first, recall.total), (v16, 1));
-    drag(&mut h, middle, middle + vec2(1000.0, 0.0));
-    key(&mut h, Key::Num1);
-    let recall = h.state().reader.recall.as_ref().expect("Again comes back");
-    assert_eq!((recall.passage.first, recall.index, recall.total), (v16, 2, 2));
-    assert!(!recall.started());
-    assert_eq!(h.state().study.due(bible_core::study::now()).len(), 1, "and stays due");
-    key(&mut h, Key::Escape);
-    assert!(h.state().reader.recall.is_none());
+    assert!(h.state().study.reviews(v16)[0].hints);
+    assert!(!m.is_suggested(bible_core::study::now()), "it is steady now");
 
     // M memorises the selected verse. Pressing it again, or on part of a passage, never resets it.
     let v17 = VerseRef::new(JOHN, 3, 17);
+    h.state_mut().reader.jump(c, Some(16), false);
+    h.run_steps(10);
     h.state_mut().reader.set_selection(Some(v17));
     key(&mut h, Key::M);
     let m = h.state().study.memorised_at(v17).cloned().expect("memorised");
     assert_eq!(m.translation, "bsb");
-    h.state_mut().study.review(v17, bible_core::memory::Grade::Good, bible_core::study::now()).unwrap();
+    h.state_mut().study.review(v17, Grade::Good, true, bible_core::study::now()).unwrap();
     key(&mut h, Key::M);
     assert_eq!(h.state().study.reviews(v17).len(), 1, "a stray M keeps the passage and its recalls");
 
@@ -209,44 +270,223 @@ fn a_memorised_verse_is_recalled_in_place() {
     click(&mut h, stop);
     assert!(h.state().study.memorised_at(v17).is_none());
 
-    // Recalling from Genesis 1 in the WEB, beside a parallel column. Luke 17:35–36 is memorised from
-    // the KJV, but the WEB leaves out verse 36; Romans 8:38–39 is due after it.
-    h.state_mut().study.review(v16, bible_core::memory::Grade::Good, bible_core::study::now()).unwrap();
+    // The sidebar's Memory row opens the Memory page. Suggested passages (new ones here) lead,
+    // with John 3:16 steady after them, by reference only.
+    let psalm = VerseRef::new(BookId::PSALMS, 23, 1);
+    h.state_mut().study.memorise(v17, v17, "kjv").unwrap();
+    h.state_mut().study.memorise(psalm, psalm, "kjv").unwrap();
+    open_memory(&mut h);
+    let y = |h: &Harness<'_, BibleApp>, label: &str| text_at(h, label).unwrap_or_else(|| panic!("{label}")).y;
+    assert!(y(&h, "SUGGESTED") < y(&h, "Psalm 23:1"));
+    assert!(y(&h, "Psalm 23:1") < y(&h, "John 3:17"));
+    assert!(y(&h, "John 3:17") < y(&h, "STEADY"));
+    assert!(y(&h, "STEADY") < y(&h, "John 3:16"));
+    assert!(text_at(&h, "New").is_some() && text_at(&h, "Practise").is_some());
+    assert!(!shows_counts(&h));
+
+    // A row recalls just its passage; a grade, even Again, returns to the page.
+    click_text(&mut h, "John 3:16");
+    assert_eq!(recalling(&h), Some(v16));
+    assert_eq!(h.state().pages.page, Page::Reader);
+    reveal(&mut h);
+    key(&mut h, Key::Num1);
+    assert_eq!(recalling(&h), None, "one passage, even after Again");
+    assert_eq!(h.state().pages.page, Page::Memory);
+    assert!(text_at(&h, "STEADY").is_none(), "Again makes it suggested");
+    assert!(y(&h, "John 3:16") < y(&h, "Psalm 23:1"), "relearning first");
+    assert!(text_at(&h, "Again").is_some());
+    // Esc returns to the page too, without grading.
+    click_text(&mut h, "John 3:17");
+    assert_eq!(recalling(&h), Some(v17));
+    key(&mut h, Key::Escape);
+    assert_eq!((recalling(&h), h.state().pages.page), (None, Page::Memory));
+    assert!(h.state().study.reviews(v17).is_empty());
+    // So does the toolbar's Back, even with no reading history to go back through.
+    click_text(&mut h, "John 3:17");
+    h.state_mut().history = History::default();
+    h.run_steps(4);
+    h.get_by_label("Back").click();
+    h.run_steps(10);
+    assert_eq!((recalling(&h), h.state().pages.page), (None, Page::Memory));
+    // A passage replaced since its recall began (from another translation, here) keeps none of
+    // that recall's grade.
+    click_text(&mut h, "John 3:17");
+    reveal(&mut h);
+    h.state_mut().study.forget(v17).unwrap();
+    h.state_mut().study.memorise(v17, v17, "web").unwrap();
+    key(&mut h, Key::Enter);
+    assert_eq!((recalling(&h), h.state().pages.page), (None, Page::Memory));
+    assert!(h.state().study.reviews(v17).is_empty(), "the replacement starts fresh");
+    assert_eq!(h.state().study.memorised_at(v17).unwrap().translation, "web");
+    // The toolbar field filters by reference, and is still there on coming back.
+    h.state_mut().pages.query = "john".into();
+    h.run_steps(4);
+    assert!(text_at(&h, "Psalm 23:1").is_none() && text_at(&h, "John 3:17").is_some());
+    click_text(&mut h, "John 3:17");
+    key(&mut h, Key::Escape);
+    assert_eq!(h.state().pages.query, "john");
+    h.state_mut().pages.query.clear();
+    h.run_steps(4);
+
+    // Each passage keeps its own hints. Turned off before anything shows, the recall counts as
+    // without hints, and the passage starts that way next time.
+    click_text(&mut h, "John 3:16");
+    assert!(h.state().reader.recall.as_ref().unwrap().letters, "its last recall had hints");
+    click_text(&mut h, "Hints: first letters");
+    let recall = h.state().reader.recall.as_ref().unwrap();
+    assert!(!recall.letters && !recall.used_hints());
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert!(!h.state().study.reviews(v16).last().unwrap().hints);
+    click_text(&mut h, "John 3:16");
+    assert!(!h.state().reader.recall.as_ref().unwrap().letters, "no hints, as last time");
+    // Turned on partway, the recall counts as with hints, even if turned off again.
+    key(&mut h, Key::ArrowRight);
+    h.run_steps(60);
+    click_text(&mut h, "Hints: none");
+    click_text(&mut h, "Hints: first letters");
+    let recall = h.state().reader.recall.as_ref().unwrap();
+    assert!(!recall.letters && recall.used_hints());
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert!(h.state().study.reviews(v16).last().unwrap().hints);
+    assert_eq!(h.state().pages.page, Page::Memory);
+    // Hints that showed once words did still count after hiding them all again, so turning hints
+    // off then isn't starting without them.
+    click_text(&mut h, "John 3:16");
+    key(&mut h, Key::ArrowRight);
+    h.run_steps(60);
+    key(&mut h, Key::ArrowLeft);
+    h.run_steps(60);
+    assert!(!h.state().reader.recall.as_ref().unwrap().started());
+    click_text(&mut h, "Hints: first letters");
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert!(h.state().study.reviews(v16).last().unwrap().hints, "hidden again, still hinted");
+    // Likewise after another translation starts the passage over.
+    click_text(&mut h, "John 3:16");
+    key(&mut h, Key::ArrowRight);
+    h.run_steps(60);
+    h.state_mut().settings.translation = "kjv".into();
+    h.run_steps(20);
+    assert!(!h.state().reader.recall.as_ref().unwrap().started());
+    click_text(&mut h, "Hints: first letters");
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert!(h.state().study.reviews(v16).last().unwrap().hints, "started over, still hinted");
+    h.state_mut().settings.translation = "bsb".into();
+    h.run_steps(10);
+
+    // Practise recalls only the suggested passages, in turn, with no count; Again comes back at
+    // the end, and the last grade returns to the page.
+    click_text(&mut h, "Practise");
+    assert_eq!(recalling(&h), Some(psalm));
+    assert!(!shows_counts(&h));
+    reveal(&mut h);
+    key(&mut h, Key::Num1);
+    assert_eq!(recalling(&h), Some(v17), "on to the next");
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert_eq!(recalling(&h), Some(psalm), "Again comes back");
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert_eq!((recalling(&h), h.state().pages.page), (None, Page::Memory));
+    assert_eq!(h.state().study.reviews(v16).len(), 6, "steady John 3:16 waits");
+    assert!(text_at(&h, "Practise all").is_some(), "nothing is suggested now");
+
+    // In Bible order, passages group by book, each with its own Practise: John's recalls only its
+    // suggested John 1:1, and the Psalms', with none suggested, says Practise all.
+    let john1 = VerseRef::new(JOHN, 1, 1);
+    h.state_mut().study.memorise(john1, john1, "kjv").unwrap();
+    h.run_steps(4);
+    click_text(&mut h, "Bible order");
+    assert!(y(&h, "23:1") < y(&h, "1:1"));
+    assert!(y(&h, "1:1") < y(&h, "3:16") && y(&h, "3:16") < y(&h, "3:17"));
+    // The button heading the book whose first row is `first_row`.
+    let book_practise = |h: &Harness<'_, BibleApp>, label: &str, first_row: &str| {
+        let row = y(h, first_row);
+        texts(h)
+            .into_iter()
+            .filter(|(t, at)| t == label && at.y < row)
+            .max_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .unwrap_or_else(|| panic!("{label} heading {first_row}"))
+            .1
+    };
+    // With the toolbar field showing only John 3, John's button practises just what shows: none of
+    // it is suggested, so all of it.
+    h.state_mut().pages.query = "john 3".into();
+    h.run_steps(4);
+    assert!(text_at(&h, "1:1").is_none());
+    let at = book_practise(&h, "Practise all", "3:16");
+    click(&mut h, at);
+    h.run_steps(30);
+    for v in [v16, v17] {
+        assert_eq!(recalling(&h), Some(v));
+        reveal(&mut h);
+        key(&mut h, Key::Enter);
+    }
+    assert_eq!((recalling(&h), h.state().pages.page), (None, Page::Memory), "not John 1:1");
+    h.state_mut().pages.query.clear();
+    h.run_steps(4);
+    let at = book_practise(&h, "Practise", "1:1");
+    click(&mut h, at);
+    h.run_steps(30);
+    assert_eq!(recalling(&h), Some(john1));
+    reveal(&mut h);
+    key(&mut h, Key::Enter);
+    assert_eq!((recalling(&h), h.state().pages.page), (None, Page::Memory), "only John 1:1");
+    let at = book_practise(&h, "Practise all", "23:1");
+    click(&mut h, at);
+    h.run_steps(30);
+    assert_eq!(recalling(&h), Some(psalm));
+    key(&mut h, Key::Escape);
+    assert_eq!(h.state().pages.page, Page::Memory);
+
+    // Practising from the Memory page while reading Genesis 1 in the WEB, beside a parallel
+    // column. Luke 17:35–36 is memorised from the KJV, but the WEB leaves out verse 36; Romans
+    // 8:38–39 is suggested after it.
+    click_text(&mut h, "Priority");
     let luke = VerseRef::new(BookId(41), 17, 35);
     let romans = VerseRef::new(BookId(44), 8, 38);
     h.state_mut().study.memorise(luke, VerseRef::new(BookId(41), 17, 36), "kjv").unwrap();
     h.state_mut().study.memorise(romans, VerseRef::new(BookId(44), 8, 39), "kjv").unwrap();
     h.state_mut().settings.translation = "web".into();
     h.state_mut().settings.parallel_on = true;
+    h.state_mut().pages.open(Page::Reader);
     let genesis = ChapterIdx::new(BookId(0), 1).unwrap();
     h.state_mut().reader.jump(genesis, Some(1), false);
     h.run_steps(20);
     assert_eq!(h.state().columns().len(), 2);
-    h.state_mut().settings.sidebar_open = true;
-    h.run_steps(30);
-    let row = text_at(&h, "Memory").expect("the sidebar's Memory row");
-    click(&mut h, row);
-    h.state_mut().settings.sidebar_open = false;
-    h.run_steps(30);
+    open_memory(&mut h);
+    click_text(&mut h, "Practise");
     assert_eq!(h.state().columns().len(), 1, "one column, so another translation can't give it away");
 
     // Part of Luke 17:35–36 can't be graded for all of it; Return skips it and the session goes on.
     let recall = h.state().reader.recall.as_ref().expect("recalling");
-    assert_eq!((recall.passage.first, recall.index, recall.total), (luke, 1, 2));
+    assert_eq!(recall.passage.first, luke);
     assert!(recall.unavailable() && !recall.done());
     assert!(text_at(&h, "Not all of it is in this translation").is_some());
     key(&mut h, Key::Enter);
     let recall = h.state().reader.recall.as_ref().expect("the rest of the session");
-    assert_eq!((recall.passage.first, recall.index, recall.total), (romans, 1, 1));
+    assert_eq!(recall.passage.first, romans);
     assert!(!recall.unavailable());
     assert!(h.state().study.reviews(luke).is_empty(), "skipped, not graded");
     assert!(h.state().study.memorised_at(luke).is_some());
 
-    // Back ends the recall and returns to where you were reading.
+    // Back ends the recall, returning to the Memory page and to where you were reading.
     h.key_press_modifiers(Modifiers::COMMAND, Key::OpenBracket);
     h.run_steps(10);
     assert!(h.state().reader.recall.is_none());
+    assert_eq!(h.state().pages.page, Page::Memory);
     assert_eq!(h.state().reader.location.0, genesis);
     assert_eq!(h.state().columns().len(), 2, "parallel again");
+
+    // The trash on a hovered row stops memorising that passage.
+    let row = text_at(&h, "Romans 8:38–39").expect("Romans on the page");
+    h.event(Event::PointerMoved(row));
+    h.run_steps(4);
+    // The page's right margin is 40 pt; the trash is 28 pt, 16 pt in from the row's end.
+    click(&mut h, Pos2::new(1280.0 - 40.0 - 16.0 - 14.0, row.y));
+    assert!(h.state().study.memorised_at(romans).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

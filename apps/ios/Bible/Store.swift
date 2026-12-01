@@ -16,9 +16,7 @@ struct ReaderSettings: Codable, Equatable {
     var headings = true
     var wholeWords = false
     var bookLayout = BookLayout.allBooks
-    /// A recall hints at hidden words with their first letters, rather than showing nothing.
-    var recallLetters = true
-    var memoryOrder = MemorySort.fading
+    var memoryOrder = MemorySort.priority
     /// Study Library (beta): sync notes, highlights, bookmarks and plans through this app's
     /// iCloud Drive folder, or a folder chosen in Files. Off until the reader turns it on.
     var studyLibrary = false
@@ -45,7 +43,6 @@ struct ReaderSettings: Codable, Equatable {
         headings = value(.headings, d.headings)
         wholeWords = value(.wholeWords, d.wholeWords)
         bookLayout = value(.bookLayout, d.bookLayout)
-        recallLetters = value(.recallLetters, d.recallLetters)
         memoryOrder = value(.memoryOrder, d.memoryOrder)
         studyLibrary = value(.studyLibrary, d.studyLibrary)
     }
@@ -79,12 +76,32 @@ struct RecallRun: Equatable {
     /// The translation being read has all of the passage, so it can be recalled and graded.
     var whole = true
     var status = RecallStatus()
+    /// First letters hint at hidden words, rather than nothing showing.
+    var hints: Bool
+    /// Some of the passage has been revealed in this attempt, even if hidden again since.
+    var everStarted = false
+    /// Hints showed while some of it was revealed, so the grade is logged as hinted.
+    var usedHints = false
+    /// Started from Memory, so ending it goes back there.
+    var returnToMemory: Bool
+    /// Just the one passage tapped: any grade returns to Memory rather than repeating Again.
+    var single: Bool
 
     var passage: MemorisedPassage { queue[index] }
 }
 
+extension MemorisedPassage {
+    /// The same version being memorised, rather than a replacement at the same first verse.
+    func isVersion(of other: MemorisedPassage) -> Bool {
+        first == other.first && last == other.last && translation == other.translation && created == other.created
+            && version == other.version
+    }
+}
+
 enum Sheet: Identifiable, Equatable {
     case search, settings, study
+    /// Study, opened on Memory.
+    case memory
     case note(VerseRef)
 
     var id: String {
@@ -92,6 +109,7 @@ enum Sheet: Identifiable, Equatable {
         case .search: "search"
         case .settings: "settings"
         case .study: "study"
+        case .memory: "memory"
         case .note(let v): "note-\(v.book)-\(v.chapter)-\(v.verse)"
         }
     }
@@ -228,7 +246,7 @@ final class Store {
                 try? bible.memorise(first: first, last: last, translation: settings.translation)
             }
             guard let m = bible.memorisedAt(verse: first) else { return }
-            recall = run([m])
+            recall = run([m], returnToMemory: false, single: true)
             showRecalled()
         }
     #endif
@@ -278,7 +296,13 @@ final class Store {
         onlineWaitTask = nil
         chapterStatus = .ready
         // Another translation's words: the recall starts the passage over.
-        if let run = recall { recall = self.run(run.queue, index: run.index) }
+        if let old = recall {
+            var restarted = run(old.queue, index: old.index, returnToMemory: old.returnToMemory, single: old.single)
+            restarted.hints = old.hints
+            restarted.everStarted = old.everStarted
+            restarted.usedHints = old.usedHints
+            recall = restarted
+        }
         warm()
     }
 
@@ -635,9 +659,13 @@ final class Store {
 
     // MARK: Moving
 
+    /// Goes where the reader asked, which ends a recall, even one in the same chapter.
     func go(to chapter: Int, verse: Int = 1, flash: Bool = false, animated: Bool = false) {
-        // Going to another chapter ends a recall.
-        if let run = recall, Int(run.passage.chapterIndex) != chapter { recall = nil }
+        recall = nil
+        move(to: chapter, verse: verse, flash: flash, animated: animated)
+    }
+
+    private func move(to chapter: Int, verse: Int, flash: Bool = false, animated: Bool = false) {
         selection = nil
         barsHidden = false
         position = Position(chapter: chapter, verse: verse)
@@ -775,17 +803,31 @@ final class Store {
 
     var memorisedCount: Int { memorisedPassages(.bibleOrder).count }
 
-    /// Recalls the memorised passages in the reader, down the Memory list as it is ordered: from
-    /// `passage`, or from the top.
-    func startRecall(from passage: MemorisedPassage? = nil) {
-        let passages = memorisedPassages(settings.memoryOrder)
-        let start = passages.firstIndex { $0.first == passage?.first } ?? 0
-        let queue = Array(passages[start...])
+    /// Practises the suggested passages in the order Memory shows, or all of them when none are.
+    func startRecall() {
+        startQueue(memorisedPassages(settings.memoryOrder))
+    }
+
+    /// Practises one book's suggested passages, or all of its passages when none are.
+    func startBookRecall(_ bookIndex: UInt8) {
+        startQueue(memorisedPassages(.bibleOrder).filter { $0.first.book == bookIndex })
+    }
+
+    /// Recalls just this passage.
+    func startSingleRecall(_ passage: MemorisedPassage) {
+        recall = run([passage], returnToMemory: true, single: true)
+        showRecalled()
+    }
+
+    /// Practises the suggested passages in `passages`, or all of them when none are.
+    func startQueue(_ passages: [MemorisedPassage]) {
+        let suggested = passages.filter(\.suggested)
+        let queue = suggested.isEmpty ? passages : suggested
         guard !queue.isEmpty else {
             show("Select verses, then Memorise")
             return
         }
-        recall = run(queue)
+        recall = run(queue, returnToMemory: true, single: false)
         showRecalled()
     }
 
@@ -795,9 +837,12 @@ final class Store {
         }
     }
 
-    /// Recalls `queue[index]`, in the translation being read.
-    private func run(_ queue: [MemorisedPassage], index: Int = 0) -> RecallRun {
-        var run = RecallRun(queue: queue, index: index)
+    /// Recalls `queue[index]`, in the translation being read, with hints as it last had them.
+    private func run(
+        _ queue: [MemorisedPassage], index: Int = 0, returnToMemory: Bool, single: Bool
+    ) -> RecallRun {
+        let hints = queue[index].defaultHints
+        var run = RecallRun(queue: queue, index: index, hints: hints, returnToMemory: returnToMemory, single: single)
         // Only all of it: a grade from part of the passage would schedule the whole.
         run.whole = bible.hasPassage(translation: settings.translation, passage: run.passage)
         return run
@@ -807,26 +852,56 @@ final class Store {
         // Recalled in the translation being read.
         guard let passage = recall?.passage else { return }
         sheet = nil
-        go(to: Int(passage.chapterIndex), verse: Int(passage.first.verse))
+        move(to: Int(passage.chapterIndex), verse: Int(passage.first.verse))
     }
 
     func recallChanged(_ status: RecallStatus) {
-        recall?.status = status
+        guard var run = recall else { return }
+        run.status = status
+        if status.started {
+            run.everStarted = true
+            if run.hints { run.usedHints = true }
+        }
+        recall = run
     }
 
-    /// Grades the passage, says what its recall chance had been, and goes on to the next, or ends.
+    /// Shows or hides first letters for this attempt. Once they show with any of it revealed,
+    /// the grade counts as hinted, even if it is hidden again or they are turned off.
+    func setRecallHints(_ on: Bool) {
+        guard var run = recall else { return }
+        run.hints = on
+        if on && run.everStarted { run.usedHints = true }
+        recall = run
+    }
+
+    /// Grades the passage and goes on to the next, or ends.
     func grade(_ grade: RecallGrade) {
         guard let run = recall, run.status.done else { return }
         let passage = run.passage
-        // Only told once graded, so the estimate can't sway the grade. A passage that came round
-        // again was seen moments ago, so its estimate says nothing.
-        let cameRound = run.queue[..<run.index].contains { $0.first == passage.first }
-        let chance = cameRound ? nil : bible.memorisedAt(verse: passage.first)?.recallChanceLabel
+        var recorded = false
         // A failed save stays on the passage, to grade again.
-        guard study({ try bible.review(first: passage.first, grade: grade) }) else { return }
-        // Again comes back at the end of this session.
-        let queue = grade == .again ? run.queue + [passage] : run.queue
-        next(queue, index: run.index + 1, graded: chance.map { "\(passage.reference) was at \($0)" })
+        guard
+            study({
+                recorded = try bible.reviewPassage(passage: passage, grade: grade, hints: run.usedHints || run.hints)
+            })
+        else { return }
+        guard recorded else {
+            // Forgotten or replaced (by a sync, say) while it was open: not graded, and gone.
+            show("\(passage.reference) changed elsewhere, so it wasn’t graded")
+            var queue = run.queue
+            queue.remove(at: run.index)
+            next(queue, index: run.index, returnToMemory: run.returnToMemory, single: run.single)
+            return
+        }
+        // In a queue, Again comes back at the end with hints as it now starts; a single-passage
+        // recall ends on any grade, matching Mac.
+        var queue = run.queue
+        if grade == .again && !run.single, let again = bible.memorisedAt(verse: passage.first),
+            again.isVersion(of: passage)
+        {
+            queue.append(again)
+        }
+        next(queue, index: run.index + 1, returnToMemory: run.returnToMemory, single: run.single)
     }
 
     /// Goes on from a passage the translation doesn't have all of, without grading it.
@@ -834,27 +909,23 @@ final class Store {
         guard let run = recall, run.status.unavailable else { return }
         var queue = run.queue
         queue.remove(at: run.index)
-        next(queue, index: run.index)
+        next(queue, index: run.index, returnToMemory: run.returnToMemory, single: run.single)
     }
 
-    private func next(_ queue: [MemorisedPassage], index: Int, graded: String? = nil) {
+    private func next(_ queue: [MemorisedPassage], index: Int, returnToMemory: Bool, single: Bool) {
         if index < queue.count {
-            recall = run(queue, index: index)
+            recall = run(queue, index: index, returnToMemory: returnToMemory, single: single)
             showRecalled()
-            if let graded { show(graded) }
         } else {
-            recall = nil
-            let n = Set(queue.map(\.first)).count
-            if let graded {
-                show(graded)
-            } else if n > 0 {
-                show(n == 1 ? "Recalled 1 passage" : "Recalled \(n) passages")
-            }
+            endRecall()
         }
     }
 
+    /// Stops recalling, back to Memory if it started there.
     func endRecall() {
+        let returnToMemory = recall?.returnToMemory ?? false
         recall = nil
+        if returnToMemory { sheet = .memory }
     }
 
     // MARK: Study

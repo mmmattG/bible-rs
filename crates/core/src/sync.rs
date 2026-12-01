@@ -393,6 +393,9 @@ pub struct MemoryChange {
     pub lapses: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_review: Option<i64>,
+    /// Tells this instance of the passage from any that replace it (empty in older files).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
     #[serde(flatten)]
     pub stamp: Stamp,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -408,6 +411,9 @@ pub struct MemoryReviewChange {
     pub at: i64,
     /// "Again", "Hard", "Good" or "Easy".
     pub grade: String,
+    /// Whether it showed first letters as hints (absent in older files: no).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hints: bool,
     /// Stable identity of this recall, so two devices grading the same way in the same second
     /// both keep their log entries.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -418,6 +424,9 @@ pub struct MemoryReviewChange {
     /// Translation the passage was learnt in when recalled (empty in older files).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub translation: String,
+    /// [`MemoryChange::instance_id`] of the passage this recall was of (empty in older files).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passage_id: String,
     #[serde(flatten)]
     pub stamp: Stamp,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -523,7 +532,7 @@ pub struct NoteConflict {
     pub found: i64,
 }
 
-fn is_false(b: &bool) -> bool {
+pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 

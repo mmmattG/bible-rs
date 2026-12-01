@@ -28,10 +28,10 @@ use serde::{Deserialize, Serialize};
 use crate::books::{BookId, ChapterIdx, VerseRef};
 use crate::highlight;
 pub use crate::highlight::{Highlight, TextSpan};
-use crate::memory::{Grade, Memorised, MemoryOrder, Review, Schedule};
+use crate::memory::{Grade, Memorised, MemoryOrder, Progress, Review, Schedule};
 use crate::sync::{
     self, BookmarkChange, HighlightPart, HighlightsChange, Hlc, MemoryChange, MemoryReviewChange, NoteChange,
-    NotePick, NoteVersion, Pick, PlanChange, PlanReadChange, VerseKey, lww,
+    NotePick, NoteVersion, Pick, PlanChange, PlanReadChange, VerseKey, is_false, lww,
 };
 pub use crate::sync::{Changes, MergeMode, MergeReport, NoteConflict, Stamp};
 
@@ -148,7 +148,7 @@ pub struct StudyStore {
     plan_revs: HashMap<String, PlanRev>,
     read_revs: HashMap<(String, u16, u8), ReadRev>,
     memory_revs: HashMap<u32, Rev>,
-    review_revs: HashMap<(u32, String), ReviewRev>,
+    review_revs: BTreeMap<(u32, String), ReviewRev>,
     conflicts: BTreeMap<(u32, Stamp), NoteConflict>,
     device: String,
     hlc: Hlc,
@@ -157,6 +157,8 @@ pub struct StudyStore {
     /// library has been written and read.
     meta: HashMap<String, String>,
     clock: Option<Clock>,
+    /// The next [`Memorised::version`] to hand out.
+    next_memory_version: u64,
 }
 
 #[cfg(feature = "native")]
@@ -212,6 +214,7 @@ CREATE TABLE IF NOT EXISTS memory(
     reps INTEGER NOT NULL, lapses INTEGER NOT NULL, last_review INTEGER,
     updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+    instance_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(book, chapter, verse));
 CREATE TABLE IF NOT EXISTS memory_reviews(
     book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL,
@@ -219,6 +222,7 @@ CREATE TABLE IF NOT EXISTS memory_reviews(
     last_verse INTEGER NOT NULL DEFAULT 0, translation TEXT NOT NULL DEFAULT '',
     updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+    hints INTEGER NOT NULL DEFAULT 0, passage_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(book, chapter, verse, id));
 CREATE TABLE IF NOT EXISTS conflicts(
     book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL,
@@ -300,14 +304,6 @@ fn key_of(v: VerseRef) -> VerseKey {
     VerseKey { book: v.book.info().code.to_string(), chapter: v.chapter, verse: v.verse }
 }
 
-fn schedule_from_reviews(created: i64, reviews: &[Review]) -> Schedule {
-    let mut s = Schedule::new(created);
-    for r in reviews {
-        s = s.next(r.grade, r.at);
-    }
-    s
-}
-
 /// A recall as stored: the grade FSRS needs, and the id sync uses to tell two recalls apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoggedReview {
@@ -315,6 +311,10 @@ struct LoggedReview {
     review: Review,
     last_verse: u8,
     translation: String,
+    /// [`Memorised::instance_id`] of the passage it was of (empty when logged before there were any).
+    passage_id: String,
+    /// When it was stamped (ms, from the hybrid clock): orders recalls logged in the same second.
+    stamp_at: i64,
 }
 
 /// Sync metadata for one recall, including tombstones (which are not in [`StudyStore::reviews`]).
@@ -323,13 +323,31 @@ struct ReviewRev {
     rev: Rev,
     at: i64,
     grade: Grade,
+    hints: bool,
     last_verse: u8,
     translation: String,
+    passage_id: String,
 }
 
-fn review_mismatches(last_verse: u8, translation: &str, m: &Memorised) -> bool {
+/// Recalls oldest first: by when they happened, then when they were stamped (a clock set back
+/// can log two in the same second), then by id.
+fn review_order(a: &LoggedReview, b: &LoggedReview) -> std::cmp::Ordering {
+    (a.review.at, a.stamp_at, &a.id).cmp(&(b.review.at, b.stamp_at, &b.id))
+}
+
+/// Whether a recall tagged this way was of another passage than `m`: another instance of it when
+/// both have ids, otherwise another range or translation.
+fn review_mismatches(last_verse: u8, translation: &str, passage_id: &str, m: &Memorised) -> bool {
+    if !passage_id.is_empty() && !m.instance_id.is_empty() {
+        return passage_id != m.instance_id;
+    }
     (last_verse != 0 && last_verse != m.last.verse)
         || (!translation.is_empty() && translation != m.translation)
+}
+
+/// An id unique to the change stamped `stamp`.
+fn stamp_id(stamp: &Stamp) -> String {
+    format!("{}:{}", stamp.at, stamp.device)
 }
 
 fn fallback_review_id(at: i64, grade: Grade) -> String {
@@ -503,6 +521,9 @@ fn ensure_memory_sync(conn: &Connection, device: &str) -> Result<()> {
     add("memory_reviews", "id", "TEXT NOT NULL DEFAULT ''")?;
     add("memory_reviews", "last_verse", "INTEGER NOT NULL DEFAULT 0")?;
     add("memory_reviews", "translation", "TEXT NOT NULL DEFAULT ''")?;
+    add("memory_reviews", "hints", "INTEGER NOT NULL DEFAULT 0")?;
+    add("memory", "instance_id", "TEXT NOT NULL DEFAULT ''")?;
+    add("memory_reviews", "passage_id", "TEXT NOT NULL DEFAULT ''")?;
     let sql: String = conn.query_row(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_reviews'",
         [],
@@ -519,12 +540,13 @@ fn ensure_memory_sync(conn: &Connection, device: &str) -> Result<()> {
                 last_verse INTEGER NOT NULL DEFAULT 0, translation TEXT NOT NULL DEFAULT '',
                 updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
                 deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+                hints INTEGER NOT NULL DEFAULT 0, passage_id TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(book, chapter, verse, id));
-             INSERT INTO memory_reviews_v2(book, chapter, verse, at, grade, id, last_verse, translation, updated_ms, device, deleted, seq)
+             INSERT INTO memory_reviews_v2(book, chapter, verse, at, grade, id, last_verse, translation, updated_ms, device, deleted, seq, hints, passage_id)
              SELECT book, chapter, verse, at, grade,
                     CASE WHEN id = '' THEN (at || ':' || grade || ':' || rowid) ELSE id END,
                     last_verse, translation,
-                    updated_ms, device, deleted, seq
+                    updated_ms, device, deleted, seq, hints, passage_id
              FROM memory_reviews;
              DROP TABLE memory_reviews;
              ALTER TABLE memory_reviews_v2 RENAME TO memory_reviews;",
@@ -563,12 +585,13 @@ impl StudyStore {
             plan_revs: HashMap::new(),
             read_revs: HashMap::new(),
             memory_revs: HashMap::new(),
-            review_revs: HashMap::new(),
+            review_revs: BTreeMap::new(),
             conflicts: BTreeMap::new(),
             device: sync::new_device_id(),
             hlc: Hlc::default(),
             seq: 0,
             clock: None,
+            next_memory_version: 1,
         }
     }
 
@@ -805,7 +828,7 @@ impl StudyStore {
             conn,
             &format!(
                 "SELECT book, chapter, verse, last_verse, translation, created, due, stability, difficulty,
-                        reps, lapses, last_review, {META} FROM memory"
+                        reps, lapses, last_review, {META}, instance_id FROM memory"
             ),
             |r| {
                 let first = verse(r)?;
@@ -819,23 +842,41 @@ impl StudyStore {
                     lapses: r.get(10)?,
                     last_review: r.get(11)?,
                 };
-                Ok((first, last, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, schedule, meta(r, 12)?))
+                let instance_id: String = r.get(16)?;
+                let created: i64 = r.get(5)?;
+                Ok((first, last, r.get::<_, String>(4)?, created, schedule, instance_id, meta(r, 12)?))
             },
         )?;
-        self.memory.clear();
+        // Reloading (after a failed transaction, say) keeps each passage's version.
+        let before = std::mem::take(&mut self.memory);
         self.memory_revs.clear();
-        for (first, last, translation, created, schedule, (rev, deleted)) in memory {
+        for (first, last, translation, created, schedule, instance_id, (rev, deleted)) in memory {
             saw(&rev);
             let Some((first, last)) = first.zip(last) else { continue };
             if !deleted {
-                self.memory.insert(first.key(), Memorised { first, last, translation, created, schedule });
+                let progress = Progress::NEW;
+                let kept = before.get(&first.key()).filter(|m| {
+                    (m.last, m.translation.as_str(), m.created, m.instance_id.as_str())
+                        == (last, translation.as_str(), created, instance_id.as_str())
+                });
+                let version = match kept {
+                    Some(m) => m.version,
+                    None => {
+                        self.next_memory_version += 1;
+                        self.next_memory_version - 1
+                    }
+                };
+                self.memory.insert(
+                    first.key(),
+                    Memorised { first, last, translation, created, schedule, progress, version, instance_id },
+                );
             }
             self.memory_revs.insert(first.key(), rev);
         }
         let reviews = query(
             conn,
             &format!(
-                "SELECT book, chapter, verse, at, grade, id, last_verse, translation, {META}
+                "SELECT book, chapter, verse, at, grade, id, last_verse, translation, {META}, hints, passage_id
                  FROM memory_reviews ORDER BY at, id, rowid"
             ),
             |r| {
@@ -843,32 +884,40 @@ impl StudyStore {
                 let grade = Grade::ALL.into_iter().find(|g| *g as i64 == n);
                 Ok((
                     verse(r)?,
-                    r.get::<_, i64>(3)?,
-                    grade,
+                    Review { at: r.get(3)?, grade: grade.unwrap_or(Grade::Again), hints: r.get(12)? },
+                    grade.is_some(),
                     r.get::<_, String>(5)?,
                     r.get::<_, u8>(6)?,
                     r.get::<_, String>(7)?,
+                    r.get::<_, String>(13)?,
                     meta(r, 8)?,
                 ))
             },
         )?;
         self.reviews.clear();
         self.review_revs.clear();
-        for (first, at, grade, id, last_verse, translation, (rev, deleted)) in reviews {
+        for (first, review, graded, id, last_verse, translation, passage_id, (rev, deleted)) in reviews {
             saw(&rev);
-            if let (Some(first), Some(grade)) = (first, grade) {
-                let id = assigned_review_id(&id, at, grade);
-                if !deleted {
-                    self.reviews.entry(first.key()).or_default().push(LoggedReview {
-                        id: id.clone(),
-                        review: Review { at, grade },
-                        last_verse,
-                        translation: translation.clone(),
-                    });
-                }
-                self.review_revs
-                    .insert((first.key(), id), ReviewRev { rev, at, grade, last_verse, translation });
+            let Some(first) = first.filter(|_| graded) else { continue };
+            let id = assigned_review_id(&id, review.at, review.grade);
+            if !deleted {
+                self.reviews.entry(first.key()).or_default().push(LoggedReview {
+                    id: id.clone(),
+                    review,
+                    last_verse,
+                    translation: translation.clone(),
+                    passage_id: passage_id.clone(),
+                    stamp_at: rev.stamp.at,
+                });
             }
+            let Review { at, grade, hints } = review;
+            self.review_revs.insert(
+                (first.key(), id),
+                ReviewRev { rev, at, grade, hints, last_verse, translation, passage_id },
+            );
+        }
+        for list in self.reviews.values_mut() {
+            list.sort_by(review_order);
         }
         self.settings = query(conn, "SELECT key, value FROM settings", |r| Ok((r.get(0)?, r.get(1)?)))?
             .into_iter()
@@ -880,6 +929,10 @@ impl StudyStore {
         let floor = self.meta.get("seq").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         self.hlc.observe(newest);
         self.seq = self.seq.max(last_seq).max(floor);
+        let keys: Vec<u32> = self.memory.keys().copied().collect();
+        for k in keys {
+            self.reconcile_memory(k);
+        }
         self.generation += 1;
         Ok(())
     }
@@ -1482,13 +1535,9 @@ impl StudyStore {
     /// Every passage being memorised, in `order` as things stand at `now`.
     pub fn memorised_by(&self, order: MemoryOrder, now: i64) -> Vec<&Memorised> {
         let mut passages: Vec<&Memorised> = self.memory.values().collect();
-        if order == MemoryOrder::Fading {
-            // `None` sorts first: a passage never recalled leads. The sort is stable, so equal
-            // chances keep the Bible's order.
-            passages.sort_by(|a, b| {
-                let (a, b) = (a.schedule.recall_chance(now), b.schedule.recall_chance(now));
-                a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
-            });
+        if order == MemoryOrder::Priority {
+            // The sort is stable, so ties keep the Bible's order.
+            passages.sort_by(|a, b| a.priority_cmp(b, now));
         }
         passages
     }
@@ -1520,21 +1569,30 @@ impl StudyStore {
         let overlapping: Vec<VerseRef> =
             self.memory.values().filter(|m| m.overlaps(first, last)).map(|m| m.first).collect();
         let t = self.now_s();
-        let m = Memorised {
-            first,
-            last,
-            translation: translation.to_string(),
-            created: t,
-            schedule: Schedule::new(t),
-        };
         self.transaction(|s| {
             for f in overlapping {
                 s.retire_overlap_loser(f)?;
             }
-            s.put_memorised(&m)
+            let rev = s.next_rev();
+            let m = Memorised {
+                first,
+                last,
+                translation: translation.to_string(),
+                created: t,
+                schedule: Schedule::new(t),
+                progress: Progress::NEW,
+                version: s.new_memory_version(),
+                instance_id: stamp_id(&rev.stamp),
+            };
+            s.store_memorised(first, Some(m), rev)
         })?;
         self.generation += 1;
         Ok(())
+    }
+
+    fn new_memory_version(&mut self) -> u64 {
+        self.next_memory_version += 1;
+        self.next_memory_version - 1
     }
 
     /// Stops memorising the passage that starts at `first`.
@@ -1581,24 +1639,32 @@ impl StudyStore {
 
     fn put_review(&mut self, first: VerseRef, review: Review) -> Result<()> {
         let rev = self.next_rev();
-        let id = format!("{}:{}", rev.stamp.at, rev.stamp.device);
-        let (last_verse, translation) = self
+        let id = stamp_id(&rev.stamp);
+        let (last_verse, translation, passage_id) = self
             .memory
             .get(&first.key())
-            .map(|m| (m.last.verse, m.translation.clone()))
-            .unwrap_or((0, String::new()));
-        self.store_review(first, LoggedReview { id, review, last_verse, translation }, true, rev)
+            .map(|m| (m.last.verse, m.translation.clone(), m.instance_id.clone()))
+            .unwrap_or_default();
+        let logged = LoggedReview { id, review, last_verse, translation, passage_id, stamp_at: rev.stamp.at };
+        self.store_review(first, logged, true, rev)
     }
 
     /// Writes a recall (`live`: it happened; otherwise a tombstone) with its stamp.
-    fn store_review(&mut self, first: VerseRef, logged: LoggedReview, live: bool, rev: Rev) -> Result<()> {
+    fn store_review(
+        &mut self,
+        first: VerseRef,
+        mut logged: LoggedReview,
+        live: bool,
+        rev: Rev,
+    ) -> Result<()> {
+        logged.stamp_at = rev.stamp.at;
         #[cfg(feature = "native")]
         {
             let code = first.book.info().code;
             let n = self.exec(
                 "UPDATE memory_reviews SET updated_ms = ?1, device = ?2, deleted = ?3, seq = ?4,
-                     at = ?5, grade = ?6, last_verse = ?7, translation = ?8
-                 WHERE book = ?9 AND chapter = ?10 AND verse = ?11 AND id = ?12",
+                     at = ?5, grade = ?6, last_verse = ?7, translation = ?8, hints = ?9, passage_id = ?14
+                 WHERE book = ?10 AND chapter = ?11 AND verse = ?12 AND id = ?13",
                 params![
                     rev.stamp.at,
                     rev.stamp.device,
@@ -1608,17 +1674,19 @@ impl StudyStore {
                     logged.review.grade as u8,
                     logged.last_verse,
                     logged.translation,
+                    logged.review.hints,
                     code,
                     first.chapter,
                     first.verse,
-                    logged.id
+                    logged.id,
+                    logged.passage_id
                 ],
             )?;
             if n == 0 {
                 self.exec(
                     "INSERT INTO memory_reviews(book, chapter, verse, at, grade, id, last_verse, translation,
-                         updated_ms, device, deleted, seq)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                         updated_ms, device, deleted, seq, hints, passage_id)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         code,
                         first.chapter,
@@ -1631,53 +1699,95 @@ impl StudyStore {
                         rev.stamp.at,
                         rev.stamp.device,
                         !live,
-                        rev.seq
+                        rev.seq,
+                        logged.review.hints,
+                        logged.passage_id
                     ],
                 )?;
             }
         }
         let key = first.key();
-        let (at, grade) = (logged.review.at, logged.review.grade);
+        let Review { at, grade, hints } = logged.review;
         let id = logged.id.clone();
         let last_verse = logged.last_verse;
         let translation = logged.translation.clone();
+        let passage_id = logged.passage_id.clone();
         let list = self.reviews.entry(key).or_default();
         list.retain(|r| r.id != id);
         if live {
             list.push(logged);
-            list.sort_by(|a, b| (a.review.at, &a.id).cmp(&(b.review.at, &b.id)));
+            list.sort_by(review_order);
         } else if list.is_empty() {
             self.reviews.remove(&key);
         }
-        self.review_revs.insert((key, id), ReviewRev { rev, at, grade, last_verse, translation });
+        self.review_revs
+            .insert((key, id), ReviewRev { rev, at, grade, hints, last_verse, translation, passage_id });
+        self.reconcile_memory(key);
         Ok(())
     }
 
-    fn forget_reviews_matching(&mut self, first: VerseRef, last_verse: u8, translation: &str) -> Result<()> {
-        let reviews = self.reviews.get(&first.key()).cloned().unwrap_or_default();
+    /// The recalls of the version of a passage that is being memorised now, oldest first.
+    fn reviews_of(&self, m: &Memorised) -> Vec<Review> {
+        self.logged_reviews_of(m).map(|r| r.review).collect()
+    }
+
+    fn logged_reviews_of<'a>(&'a self, m: &'a Memorised) -> impl Iterator<Item = &'a LoggedReview> {
+        self.reviews
+            .get(&m.first.key())
+            .into_iter()
+            .flatten()
+            .filter(|r| !review_mismatches(r.last_verse, &r.translation, &r.passage_id, m))
+    }
+
+    /// `m` with its schedule and progress worked out again from its recalls.
+    fn reconciled(&self, mut m: Memorised) -> Memorised {
+        let reviews = self.reviews_of(&m);
+        m.reconcile(&reviews);
+        m
+    }
+
+    /// Works out a passage's schedule and progress again from its recalls, here in memory: the
+    /// file catches up when the passage is next stored.
+    fn reconcile_memory(&mut self, key: u32) {
+        let Some(m) = self.memory.get(&key).cloned() else { return };
+        let m = self.reconciled(m);
+        self.memory.insert(key, m);
+    }
+
+    /// Tombstones the live recalls of `outgoing`, a passage being replaced, sparing any already
+    /// tagged with the instance id `incoming` of the one replacing it.
+    fn forget_reviews_of(&mut self, outgoing: &Memorised, incoming: &str) -> Result<()> {
+        let reviews: Vec<LoggedReview> = self
+            .logged_reviews_of(outgoing)
+            .filter(|r| incoming.is_empty() || r.passage_id != incoming)
+            .cloned()
+            .collect();
         for logged in reviews {
-            let matches_version = if logged.last_verse == 0 && logged.translation.is_empty() {
-                true
-            } else {
-                logged.last_verse == last_verse && logged.translation == translation
-            };
-            if matches_version {
-                let rev = self.next_rev();
-                self.store_review(first, logged, false, rev)?;
-            }
+            let rev = self.next_rev();
+            self.store_review(outgoing.first, logged, false, rev)?;
         }
         Ok(())
     }
 
-    /// Records a recall of the passage that starts at `first`, scheduling it again.
-    pub fn review(&mut self, first: VerseRef, grade: Grade, at: i64) -> Result<()> {
-        let Some(mut m) = self.memory.get(&first.key()).cloned() else {
-            bail!("{first} isn't being memorised")
+    /// Records a recall of the passage that starts at `first`, with first letters as hints or
+    /// not, scheduling it again from its whole log.
+    pub fn review(&mut self, first: VerseRef, grade: Grade, hints: bool, at: i64) -> Result<()> {
+        let Some(m) = self.memory.get(&first.key()).cloned() else { bail!("{first} isn't being memorised") };
+        let latest = self.logged_reviews_of(&m).last().map(|r| (r.review.at, r.stamp_at));
+        // A clock set back never puts a recall before the one already logged. Logged in the same
+        // second, it goes after by its stamp, unless that is behind (the clock was set back after
+        // a recall stamped ahead): then a second later.
+        let at = match latest {
+            Some((last_at, last_stamp)) if at <= last_at => {
+                let next_stamp = self.wall_ms().max(self.hlc.last() + 1);
+                if next_stamp > last_stamp { last_at } else { last_at + 1 }
+            }
+            _ => at,
         };
-        m.schedule = m.schedule.next(grade, at);
         self.transaction(|s| {
-            s.put_review(first, Review { at, grade })?;
-            s.put_memorised(&m)
+            s.put_review(first, Review { at, grade, hints })?;
+            let Some(current) = s.memory.get(&first.key()).cloned() else { return Ok(()) };
+            s.put_memorised(&current)
         })?;
         self.generation += 1;
         Ok(())
@@ -1690,6 +1800,7 @@ impl StudyStore {
 
     /// Writes a memorised passage (`None`: a tombstone) with its stamp.
     fn store_memorised(&mut self, first: VerseRef, passage: Option<Memorised>, rev: Rev) -> Result<()> {
+        let passage = passage.map(|m| self.reconciled(m));
         #[cfg(feature = "native")]
         {
             let (last_verse, translation, created, due, stability, difficulty, reps, lapses, last_review) =
@@ -1706,16 +1817,19 @@ impl StudyStore {
                         m.schedule.last_review,
                     )
                 });
+            let instance_id = passage.as_ref().map_or("", |m| m.instance_id.as_str());
             self.exec(
                 "INSERT INTO memory(book, chapter, verse, last_verse, translation, created, due,
-                     stability, difficulty, reps, lapses, last_review, updated_ms, device, deleted, seq)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                     stability, difficulty, reps, lapses, last_review, updated_ms, device, deleted, seq,
+                     instance_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(book, chapter, verse) DO UPDATE SET
                      last_verse = excluded.last_verse, translation = excluded.translation,
                      created = excluded.created, due = excluded.due, stability = excluded.stability,
                      difficulty = excluded.difficulty, reps = excluded.reps, lapses = excluded.lapses,
                      last_review = excluded.last_review, updated_ms = excluded.updated_ms,
-                     device = excluded.device, deleted = excluded.deleted, seq = excluded.seq",
+                     device = excluded.device, deleted = excluded.deleted, seq = excluded.seq,
+                     instance_id = excluded.instance_id",
                 params![
                     first.book.info().code,
                     first.chapter,
@@ -1732,7 +1846,8 @@ impl StudyStore {
                     rev.stamp.at,
                     rev.stamp.device,
                     passage.is_none(),
-                    rev.seq
+                    rev.seq,
+                    instance_id
                 ],
             )?;
         }
@@ -1801,34 +1916,15 @@ impl StudyStore {
             return self.forget_passage(first);
         };
         let rev = Rev { stamp: Stamp::new(loser.at, format!("{}~", loser.device)), seq: self.next_seq() };
-        let (last, translation) = match self.memory.get(&first.key()) {
-            Some(m) => (m.last.verse, m.translation.clone()),
-            None => return Ok(()),
-        };
+        let Some(outgoing) = self.memory.get(&first.key()).cloned() else { return Ok(()) };
         self.store_memorised(first, None, rev)?;
-        self.forget_reviews_matching(first, last, &translation)
+        self.forget_reviews_of(&outgoing, "")
     }
 
-    /// Rebuilds a live passage's schedule from its recalls, so two devices that each reviewed it
-    /// agree after they have both logs.
+    /// Rebuilds a live passage's schedule from its recalls and writes it, keeping its stamp, so
+    /// two devices that each reviewed it agree after they have both logs.
     fn rebuild_memory_from_reviews(&mut self, first: VerseRef) -> Result<()> {
-        let Some(mut m) = self.memory.get(&first.key()).cloned() else { return Ok(()) };
-        let reviews = self
-            .reviews
-            .get(&first.key())
-            .into_iter()
-            .flatten()
-            .filter(|r| !review_mismatches(r.last_verse, &r.translation, &m))
-            .map(|r| r.review)
-            .collect::<Vec<_>>();
-        if reviews.is_empty() {
-            return Ok(());
-        }
-        let rebuilt = schedule_from_reviews(m.created, &reviews);
-        if rebuilt == m.schedule {
-            return Ok(());
-        }
-        m.schedule = rebuilt;
+        let Some(m) = self.memory.get(&first.key()).cloned() else { return Ok(()) };
         let Some(rev) = self.memory_revs.get(&first.key()).cloned() else { return Ok(()) };
         self.store_memorised(m.first, Some(m), rev)
     }
@@ -2025,6 +2121,7 @@ impl StudyStore {
                         reps: m.schedule.reps,
                         lapses: m.schedule.lapses,
                         last_review: m.schedule.last_review.map(rfc3339),
+                        instance_id: m.instance_id.clone(),
                         reviews: self
                             .reviews
                             .get(&m.first.key())
@@ -2037,9 +2134,11 @@ impl StudyStore {
                                 ExportReview {
                                     at: rfc3339(r.review.at),
                                     grade: r.review.grade.name().to_string(),
+                                    hints: r.review.hints,
                                     id: Some(r.id.clone()),
                                     last_verse: (r.last_verse != 0).then_some(r.last_verse),
                                     translation: (!r.translation.is_empty()).then(|| r.translation.clone()),
+                                    passage_id: r.passage_id.clone(),
                                     updated_ms: Some(rs.at),
                                     device: Some(rs.device),
                                 }
@@ -2307,6 +2406,7 @@ impl StudyStore {
                 reps: m.reps,
                 lapses: m.lapses,
                 last_review,
+                instance_id: m.instance_id.clone(),
                 stamp: stamp(m.updated_ms, &m.device, newest),
                 deleted: false,
             });
@@ -2318,9 +2418,11 @@ impl StudyStore {
                     verse: first.clone(),
                     at,
                     grade,
+                    hints: r.hints,
                     id: assigned_review_id(r.id.as_deref().unwrap_or(""), at, g),
                     last_verse: r.last_verse.unwrap_or(0),
                     translation: r.translation.clone().unwrap_or_default(),
+                    passage_id: r.passage_id.clone(),
                     stamp: stamp(r.updated_ms, &r.device, at),
                     deleted: false,
                 });
@@ -2561,6 +2663,7 @@ impl StudyStore {
                 reps: s.map_or(0, |s| s.reps),
                 lapses: s.map_or(0, |s| s.lapses),
                 last_review: s.and_then(|s| s.last_review),
+                instance_id: m.map(|m| m.instance_id.clone()).unwrap_or_default(),
                 stamp: rev.stamp.clone(),
                 deleted: m.is_none(),
             });
@@ -2575,9 +2678,11 @@ impl StudyStore {
                 verse: key_of(v),
                 at: rr.at,
                 grade: rr.grade.name().to_string(),
+                hints: rr.hints,
                 id: id.clone(),
                 last_verse: rr.last_verse,
                 translation: rr.translation.clone(),
+                passage_id: rr.passage_id.clone(),
                 stamp: rr.rev.stamp.clone(),
                 deleted: !live,
             });
@@ -2824,6 +2929,12 @@ impl StudyStore {
             report.plan_reads += 1;
         }
         let mut rebuild = Vec::new();
+        // Deleted recalls first, so a passage arriving with them meets its old log already gone:
+        // a passage forgotten and added again elsewhere, or restored from a backup, isn't
+        // scheduled from the recalls it replaced.
+        for c in changes.memory_reviews.iter().filter(|c| c.deleted) {
+            self.merge_review(c, mode, &mut report, &mut rebuild)?;
+        }
         for c in &changes.memory {
             let Some(first) = verse_of(&c.verse) else { continue };
             let k = first.key();
@@ -2861,19 +2972,40 @@ impl StudyStore {
                     || m.schedule.lapses != c.lapses
                     || m.schedule.last_review != c.last_review
             });
-            let rev = match lww(local.as_ref().map(|(s, l)| (s, *l)), (&c.stamp, !c.deleted), mode) {
-                Pick::Local if replace && (differs || !stale.is_empty()) => self.next_rev(),
+            // Stamped here, after the recalls it drops: their tombstones don't retire its schedule.
+            let restamp = match lww(local.as_ref().map(|(s, l)| (s, *l)), (&c.stamp, !c.deleted), mode) {
+                Pick::Local if replace && (differs || !stale.is_empty()) => true,
                 Pick::Local => continue,
-                Pick::Remote => Rev { stamp: c.stamp.clone(), seq: self.next_seq() },
-                Pick::Revive => self.next_rev(),
+                Pick::Remote => !stale.is_empty(),
+                Pick::Revive => true,
             };
             for logged in stale {
                 let rev = self.next_rev();
                 self.store_review(first, logged, false, rev)?;
             }
-            let created = match self.memory.get(&k).map(|m| m.created) {
-                Some(l) if l > 0 && (c.created == 0 || l < c.created) => l,
-                _ => c.created,
+            let rev =
+                if restamp { self.next_rev() } else { Rev { stamp: c.stamp.clone(), seq: self.next_seq() } };
+            // A newer copy of the same instance of the passage here keeps its start and version;
+            // anything else (another range or translation, the same one added again, or a
+            // backup's) replaces it. Passages from before instance ids tell by their start.
+            let same = self.memory.get(&k).filter(|m| {
+                mode == MergeMode::Sync
+                    && m.last.verse == c.last_verse
+                    && m.translation == c.translation
+                    && if m.instance_id.is_empty() || c.instance_id.is_empty() {
+                        m.created == c.created || m.created == 0 || c.created == 0
+                    } else {
+                        m.instance_id == c.instance_id
+                    }
+            });
+            let replaces = same.is_none();
+            let (created, version, instance_id) = match same {
+                Some(m) => (
+                    if m.created > 0 { m.created } else { c.created },
+                    m.version,
+                    if m.instance_id.is_empty() { c.instance_id.clone() } else { m.instance_id.clone() },
+                ),
+                None => (c.created, self.new_memory_version(), c.instance_id.clone()),
             };
             let passage = if c.deleted {
                 None
@@ -2895,19 +3027,23 @@ impl StudyStore {
                         lapses: c.lapses,
                         last_review: c.last_review,
                     },
+                    progress: Progress::NEW,
+                    version,
+                    instance_id,
                 })
             };
             if let Some(m) = &passage {
                 if mode == MergeMode::Import {
                     self.retire_overlapping(m.first, m.last, m.first)?;
                 }
-                if let Some((old_last, old_tr)) =
-                    self.memory.get(&k).map(|old| (old.last.verse, old.translation.clone()))
-                    && (old_last != m.last.verse || old_tr != m.translation)
+                if let Some(old) = self.memory.get(&k).cloned()
+                    && ((replaces && mode == MergeMode::Sync)
+                        || old.last.verse != m.last.verse
+                        || old.translation != m.translation)
                 {
-                    // Only grades of the outgoing range: a newer recall of the incoming one may
+                    // Only grades of the outgoing passage: a newer recall of the incoming one may
                     // already be waiting, and must not be deleted before its passage arrives.
-                    self.forget_reviews_matching(first, old_last, &old_tr)?;
+                    self.forget_reviews_of(&old, &m.instance_id)?;
                 }
             } else {
                 // Only recalls from before the deletion: a newer one belongs to a replacement
@@ -2918,28 +3054,8 @@ impl StudyStore {
             report.memory += 1;
             rebuild.push(first);
         }
-        for c in &changes.memory_reviews {
-            let Some(first) = verse_of(&c.verse) else { continue };
-            let Some(grade) = Grade::from_name(&c.grade) else { continue };
-            let id = assigned_review_id(&c.id, c.at, grade);
-            let key = (first.key(), id.clone());
-            let local = self.review_revs.get(&key).map(|r| r.rev.stamp.clone());
-            let live_here = self.reviews.get(&first.key()).is_some_and(|rs| rs.iter().any(|r| r.id == id));
-            let rev = match lww(local.as_ref().map(|s| (s, live_here)), (&c.stamp, !c.deleted), mode) {
-                Pick::Local => continue,
-                Pick::Remote => Rev { stamp: c.stamp.clone(), seq: self.next_seq() },
-                Pick::Revive => self.next_rev(),
-            };
-            let last_verse = c.last_verse;
-            let translation = c.translation.clone();
-            self.store_review(
-                first,
-                LoggedReview { id, review: Review { at: c.at, grade }, last_verse, translation },
-                !c.deleted,
-                rev,
-            )?;
-            report.memory_reviews += 1;
-            rebuild.push(first);
+        for c in changes.memory_reviews.iter().filter(|c| !c.deleted) {
+            self.merge_review(c, mode, &mut report, &mut rebuild)?;
         }
         if mode == MergeMode::Sync {
             let forgotten = self.resolve_memory_overlaps()?;
@@ -2959,6 +3075,43 @@ impl StudyStore {
             }
         }
         Ok(report)
+    }
+
+    /// Takes in one recall (or its tombstone) from `merge_records`.
+    fn merge_review(
+        &mut self,
+        c: &MemoryReviewChange,
+        mode: MergeMode,
+        report: &mut MergeReport,
+        rebuild: &mut Vec<VerseRef>,
+    ) -> Result<()> {
+        let Some(first) = verse_of(&c.verse) else { return Ok(()) };
+        let Some(grade) = Grade::from_name(&c.grade) else { return Ok(()) };
+        let id = assigned_review_id(&c.id, c.at, grade);
+        let key = (first.key(), id.clone());
+        let local = self.review_revs.get(&key).map(|r| r.rev.stamp.clone());
+        let live_here = self.reviews.get(&first.key()).is_some_and(|rs| rs.iter().any(|r| r.id == id));
+        let rev = match lww(local.as_ref().map(|s| (s, live_here)), (&c.stamp, !c.deleted), mode) {
+            Pick::Local => return Ok(()),
+            Pick::Remote => Rev { stamp: c.stamp.clone(), seq: self.next_seq() },
+            Pick::Revive => self.next_rev(),
+        };
+        self.store_review(
+            first,
+            LoggedReview {
+                id,
+                review: Review { at: c.at, grade, hints: c.hints },
+                last_verse: c.last_verse,
+                translation: c.translation.clone(),
+                passage_id: c.passage_id.clone(),
+                stamp_at: c.stamp.at,
+            },
+            !c.deleted,
+            rev,
+        )?;
+        report.memory_reviews += 1;
+        rebuild.push(first);
+        Ok(())
     }
 
     /// Unticks a plan's passages ticked before it was (re)started at `reset` (ms).
@@ -3078,6 +3231,8 @@ struct ExportMemorised {
     lapses: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_review: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    instance_id: String,
     /// Every recall, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviews: Vec<ExportReview>,
@@ -3092,12 +3247,16 @@ struct ExportMemorised {
 struct ExportReview {
     at: String,
     grade: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hints: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_verse: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     translation: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    passage_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3317,6 +3476,7 @@ mod plan_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::replay;
 
     fn jn316() -> VerseRef {
         VerseRef::new(BookId(42), 3, 16)
@@ -3366,7 +3526,7 @@ mod tests {
             s.memorise(v(17), v(18), "kjv").unwrap();
             assert!(s.memorised_at(v(16)).is_none());
             assert_eq!(s.memorised().len(), 1);
-            s.review(v(17), Grade::Good, now()).unwrap();
+            s.review(v(17), Grade::Good, false, now()).unwrap();
             assert!(s.due(now()).is_empty());
             assert!(s.memorise(v(18), VerseRef::new(BookId(42), 4, 1), "kjv").is_err());
         }
@@ -3379,7 +3539,7 @@ mod tests {
     }
 
     #[test]
-    fn memorised_passages_list_by_fading_or_in_bible_order() {
+    fn memorised_passages_list_by_priority_or_in_bible_order() {
         const DAY: i64 = 86_400;
         let mut s = StudyStore::open_in_memory().unwrap();
         let (psalm, john, romans) = (
@@ -3391,15 +3551,15 @@ mod tests {
             s.memorise(v, v, "kjv").unwrap();
         }
         let start = now();
-        s.review(psalm, Grade::Good, start).unwrap();
-        s.review(john, Grade::Good, start + 5 * DAY).unwrap();
+        s.review(psalm, Grade::Good, false, start).unwrap();
+        s.review(john, Grade::Good, false, start + 5 * DAY).unwrap();
         let today = start + 6 * DAY;
         let firsts = |order| s.memorised_by(order, today).iter().map(|m| m.first).collect::<Vec<_>>();
         assert_eq!(firsts(MemoryOrder::Bible), [psalm, john, romans]);
         assert_eq!(
-            firsts(MemoryOrder::Fading),
-            [romans, psalm, john],
-            "never recalled, then the longest ago"
+            firsts(MemoryOrder::Priority),
+            [psalm, romans, john],
+            "fading, then never recalled, then the one recalled yesterday"
         );
     }
 
@@ -3408,7 +3568,7 @@ mod tests {
         let v = |n| VerseRef::new(BookId(42), 3, n);
         let mut s = StudyStore::open_in_memory().unwrap();
         s.memorise(v(16), v(17), "bsb").unwrap();
-        s.review(v(16), Grade::Good, now()).unwrap();
+        s.review(v(16), Grade::Good, false, now()).unwrap();
         let saved = s.memorised_at(v(16)).cloned().unwrap();
 
         let study_only = s.export_json_with("BSB", |_| None, Include::STUDY).unwrap();
@@ -3430,6 +3590,85 @@ mod tests {
     }
 
     #[test]
+    fn memorised_passages_order_by_priority() {
+        const DAY: i64 = 86_400;
+        let mut s = StudyStore::open_in_memory().unwrap();
+        let v = |n| VerseRef::new(BookId(42), 3, n);
+        for n in 1..=6 {
+            s.memorise(v(n), v(n), "kjv").unwrap();
+        }
+        let today = now() + 3000 * DAY;
+        let ago = |days: f64| today - (days * DAY as f64) as i64;
+        // Relearning: graded Again three days ago, and yesterday.
+        s.review(v(6), Grade::Good, false, ago(20.0)).unwrap();
+        s.review(v(6), Grade::Again, false, ago(3.0)).unwrap();
+        s.review(v(5), Grade::Again, false, ago(1.0)).unwrap();
+        // Recalled once, at about 75%, 35% and 97% likely to come back now.
+        s.review(v(4), Grade::Good, false, ago(12.8)).unwrap();
+        s.review(v(3), Grade::Good, false, ago(2127.0)).unwrap();
+        s.review(v(2), Grade::Good, false, ago(0.5)).unwrap();
+        // v(1) is never recalled.
+        let chance = |n| s.memorised_at(v(n)).unwrap().schedule.recall_chance(today).unwrap();
+        assert!((chance(4) - 0.75).abs() < 0.01 && (chance(3) - 0.35).abs() < 0.01, "{}", chance(3));
+        assert!(chance(2) > 0.95);
+        let order: Vec<(u8, bool)> = s
+            .memorised_by(MemoryOrder::Priority, today)
+            .iter()
+            .map(|m| (m.first.verse, m.is_suggested(today)))
+            .collect();
+        assert_eq!(
+            order,
+            [(6, true), (5, true), (4, true), (3, true), (1, true), (2, false)],
+            "Again the longest ago, the sweet spot, the faded, the new; then the steady"
+        );
+        assert_eq!(s.memorised_by(MemoryOrder::Bible, today)[0].first, v(1));
+    }
+
+    #[test]
+    fn hints_are_kept_with_each_recall() {
+        let dir = std::env::temp_dir().join(format!("bible-rs-hints-{}", std::process::id()));
+        let path = dir.join("study.sqlite");
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = |n| VerseRef::new(BookId(42), 3, n);
+        let t = 1_790_000_000;
+        let log = [
+            Review { at: t, grade: Grade::Good, hints: true },
+            Review { at: t + 86_400 * 2, grade: Grade::Good, hints: false },
+        ];
+        let saved = {
+            let mut s = StudyStore::open(&path).unwrap();
+            s.memorise(v(16), v(17), "bsb").unwrap();
+            for r in log {
+                s.review(v(16), r.grade, r.hints, r.at).unwrap();
+            }
+            s.memorised_at(v(16)).cloned().unwrap()
+        };
+        assert_eq!((saved.schedule, saved.progress), replay(saved.created, &log), "live is the replay");
+        assert!(!saved.progress.hints);
+
+        let s = StudyStore::open(&path).unwrap();
+        assert_eq!(s.reviews(v(16)), log, "hints survive reopening");
+        let reopened = s.memorised_at(v(16)).unwrap();
+        assert_eq!((reopened.schedule, reopened.progress), (saved.schedule, saved.progress));
+
+        let backup = s.export_json_with("BSB", |_| None, Include::EVERYTHING).unwrap();
+        assert_eq!(backup.matches("\"hints\": true").count(), 1, "only hinted recalls say so");
+        let mut restored = StudyStore::open_in_memory().unwrap();
+        restored.import_json(&backup).unwrap();
+        assert_eq!(restored.reviews(v(16)), log, "and a backup");
+        assert_eq!(restored.memorised_at(v(16)).unwrap().progress, saved.progress);
+
+        // A backup from before hints reads as recalls without them.
+        let older = backup.replace("\"hints\": true,", "");
+        assert!(!older.contains("hints"));
+        let mut restored = StudyStore::open_in_memory().unwrap();
+        restored.import_json(&older).unwrap();
+        assert!(restored.reviews(v(16)).iter().all(|r| !r.hints));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn every_recall_is_logged_and_kept() {
         let dir = std::env::temp_dir().join(format!("bible-rs-reviews-{}", std::process::id()));
         let path = dir.join("study.sqlite");
@@ -3439,11 +3678,14 @@ mod tests {
         {
             let mut s = StudyStore::open(&path).unwrap();
             s.memorise(v(16), v(17), "bsb").unwrap();
-            s.review(v(16), Grade::Again, t).unwrap();
-            s.review(v(16), Grade::Good, t + 600).unwrap();
+            s.review(v(16), Grade::Again, false, t).unwrap();
+            s.review(v(16), Grade::Good, false, t + 600).unwrap();
         }
         let mut s = StudyStore::open(&path).unwrap();
-        let log = [Review { at: t, grade: Grade::Again }, Review { at: t + 600, grade: Grade::Good }];
+        let log = [
+            Review { at: t, grade: Grade::Again, hints: false },
+            Review { at: t + 600, grade: Grade::Good, hints: false },
+        ];
         assert_eq!(s.reviews(v(16)), log);
         let replayed = log.iter().fold(Schedule::new(t), |sch, r| sch.next(r.grade, r.at));
         assert_eq!(
@@ -3828,6 +4070,7 @@ mod sync_tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
+    use crate::memory::replay;
 
     /// A store on device `device` whose clock reads what the returned handle says (Unix ms).
     fn device(device: &str, start_ms: i64) -> (StudyStore, Arc<AtomicI64>) {
@@ -4570,7 +4813,7 @@ mod sync_tests {
         let m = b.memorised_at(v(16)).cloned().unwrap();
         assert_eq!((m.first, m.last, m.translation.as_str()), (v(16), v(17), "kjv"));
         later(&clock, 10);
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         assert_eq!(sync(&a, &mut b).memory_reviews, 1);
         assert_eq!(b.reviews(v(16)).len(), 1);
         assert_eq!(b.memorised_at(v(16)).unwrap().schedule, a.memorised_at(v(16)).unwrap().schedule);
@@ -4588,7 +4831,7 @@ mod sync_tests {
         a.memorise(v(16), v(16), "kjv").unwrap();
         sync(&a, &mut b);
         later(&clock_b, 10);
-        b.review(v(16), Grade::Good, b.now_s()).unwrap();
+        b.review(v(16), Grade::Good, false, b.now_s()).unwrap();
         later(&clock_a, 20);
         a.forget(v(16)).unwrap();
         sync(&b, &mut a);
@@ -4604,7 +4847,7 @@ mod sync_tests {
         let (mut a, _) = device("aaaa", T0);
         let (mut b, _) = device("bbbb", T0);
         a.memorise(v(16), v(16), "kjv").unwrap();
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         let mut only_reviews = a.changes_since(0, false);
         only_reviews.memory.clear();
         b.merge(&only_reviews, MergeMode::Sync).unwrap();
@@ -4624,7 +4867,7 @@ mod sync_tests {
         let (mut a, clock_a) = device("aaaa", T0);
         let (mut b, clock_b) = device("bbbb", T0);
         a.memorise(v(16), v(18), "kjv").unwrap();
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         later(&clock_b, 10);
         b.memorise(v(16), v(17), "kjv").unwrap();
         sync(&b, &mut a);
@@ -4648,7 +4891,7 @@ mod sync_tests {
         a.memorise(v(16), v(17), "kjv").unwrap();
         sync(&a, &mut b);
         later(&clock_a, 10);
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         later(&clock_b, 20);
         b.memorise(v(16), v(18), "kjv").unwrap();
         sync(&a, &mut b);
@@ -4673,7 +4916,7 @@ mod sync_tests {
         later(&clock_b, 10);
         b.memorise(v(16), v(18), "kjv").unwrap();
         later(&clock_b, 10);
-        b.review(v(16), Grade::Good, b.now_s()).unwrap();
+        b.review(v(16), Grade::Good, false, b.now_s()).unwrap();
         let mut only_review = b.changes_since(0, false);
         only_review.memory.clear();
         a.merge(&only_review, MergeMode::Sync).unwrap();
@@ -4695,9 +4938,9 @@ mod sync_tests {
         a.memorise(v(16), v(16), "kjv").unwrap();
         sync(&a, &mut b);
         let at = a.now_s();
-        a.review(v(16), Grade::Good, at).unwrap();
-        a.review(v(16), Grade::Hard, at).unwrap();
-        b.review(v(16), Grade::Good, at).unwrap();
+        a.review(v(16), Grade::Good, false, at).unwrap();
+        a.review(v(16), Grade::Hard, false, at).unwrap();
+        b.review(v(16), Grade::Good, false, at).unwrap();
         sync(&a, &mut b);
         sync(&b, &mut a);
         for s in [&a, &b] {
@@ -4708,7 +4951,7 @@ mod sync_tests {
         }
         assert_eq!(a.reviews(v(16)), b.reviews(v(16)));
         assert_eq!(a.memorised_at(v(16)).unwrap().schedule, b.memorised_at(v(16)).unwrap().schedule);
-        let rebuilt = schedule_from_reviews(a.memorised_at(v(16)).unwrap().created, &a.reviews(v(16)));
+        let rebuilt = replay(a.memorised_at(v(16)).unwrap().created, &a.reviews(v(16))).0;
         assert_eq!(a.memorised_at(v(16)).unwrap().schedule, rebuilt);
     }
 
@@ -4720,18 +4963,46 @@ mod sync_tests {
         sync(&a, &mut b);
         let created = a.memorised_at(v(16)).unwrap().created;
         later(&clock_a, 10_000);
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         later(&clock_b, 20_000);
-        b.review(v(16), Grade::Hard, b.now_s()).unwrap();
+        b.review(v(16), Grade::Hard, false, b.now_s()).unwrap();
         sync(&a, &mut b);
         sync(&b, &mut a);
         let reviews_a = a.reviews(v(16)).to_vec();
         let reviews_b = b.reviews(v(16)).to_vec();
         assert_eq!(reviews_a, reviews_b);
         assert_eq!(reviews_a.len(), 2);
-        let expected = schedule_from_reviews(created, &reviews_a);
+        let expected = replay(created, &reviews_a).0;
         assert_eq!(a.memorised_at(v(16)).unwrap().schedule, expected);
         assert_eq!(b.memorised_at(v(16)).unwrap().schedule, expected);
+    }
+
+    #[test]
+    fn hints_sync_with_each_recall() {
+        let (mut a, clock_a) = device("aaaa", T0);
+        let (mut b, clock_b) = device("bbbb", T0);
+        a.memorise(v(16), v(16), "web").unwrap();
+        sync(&a, &mut b);
+        later(&clock_a, 10_000);
+        a.review(v(16), Grade::Good, true, a.now_s()).unwrap();
+        later(&clock_b, 3 * 86_400_000);
+        b.review(v(16), Grade::Good, false, b.now_s()).unwrap();
+        sync(&a, &mut b);
+        sync(&b, &mut a);
+        let hints: Vec<bool> = a.reviews(v(16)).iter().map(|r| r.hints).collect();
+        assert_eq!(hints, [true, false]);
+        assert_eq!(a.reviews(v(16)), b.reviews(v(16)));
+        let (ma, mb) = (a.memorised_at(v(16)).unwrap(), b.memorised_at(v(16)).unwrap());
+        assert_eq!((ma.schedule, ma.progress), (mb.schedule, mb.progress));
+        assert_eq!((ma.schedule, ma.progress), replay(ma.created, &a.reviews(v(16))));
+        assert!(!ma.progress.hints);
+
+        // A file from before hints decodes as recalls without them, and false isn't written.
+        let changes = a.changes_since(0, false);
+        let json = serde_json::to_string(&changes).unwrap();
+        assert_eq!(json.matches("\"hints\":true").count(), 1, "{json}");
+        let older: Changes = serde_json::from_str(&json.replace("\"hints\":true,", "")).unwrap();
+        assert!(older.memory_reviews.iter().all(|r| !r.hints));
     }
 
     #[test]
@@ -4762,7 +5033,7 @@ mod sync_tests {
         {
             let mut s = StudyStore::open(&path).unwrap();
             s.memorise(v(16), v(17), "kjv").unwrap();
-            s.review(v(16), Grade::Good, s.now_s()).unwrap();
+            s.review(v(16), Grade::Good, false, s.now_s()).unwrap();
             s.forget(v(16)).unwrap();
             assert!(s.changes_since(0, false).memory.iter().any(|c| c.deleted));
         }
@@ -4807,16 +5078,16 @@ mod sync_tests {
     fn a_backup_replaces_a_newer_passage_and_its_recalls() {
         let (mut a, clock) = device("aaaa", T0);
         a.memorise(v(16), v(17), "kjv").unwrap();
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         let saved = a.memorised_at(v(16)).cloned().unwrap();
         let backup = a.export_json_with("KJV", |_| None, Include::EVERYTHING).unwrap();
         // After the backup: another recall, and the same range in another translation.
         later(&clock, 86_400_000);
-        a.review(v(16), Grade::Again, a.now_s()).unwrap();
+        a.review(v(16), Grade::Again, false, a.now_s()).unwrap();
         assert_eq!(a.reviews(v(16)).len(), 2);
         later(&clock, 10);
         a.memorise(v(16), v(18), "bsb").unwrap();
-        a.review(v(16), Grade::Easy, a.now_s()).unwrap();
+        a.review(v(16), Grade::Easy, false, a.now_s()).unwrap();
         a.import_json(&backup).unwrap();
         let m = a.memorised_at(v(16)).cloned().unwrap();
         assert_eq!((m.last, m.translation.as_str()), (v(17), "kjv"), "the backup's passage wins");
@@ -4833,7 +5104,7 @@ mod sync_tests {
         let (mut a, _) = device("aaaa", T0);
         let (mut b, _) = device("bbbb", T0);
         a.memorise(v(16), v(16), "kjv").unwrap();
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         let mut only_reviews = a.changes_since(0, false);
         only_reviews.memory.clear();
         b.merge(&only_reviews, MergeMode::Sync).unwrap();
@@ -4848,7 +5119,7 @@ mod sync_tests {
         let (mut a, _) = device("aaaa", T0);
         let (mut b, _) = device("bbbb", T0);
         a.memorise(v(16), v(16), "kjv").unwrap();
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         let mut only_reviews = a.changes_since(0, false);
         only_reviews.memory.clear();
         b.merge(&only_reviews, MergeMode::Sync).unwrap();
@@ -4871,7 +5142,7 @@ mod sync_tests {
         sync(&a, &mut c);
         later(&clock_c, 10);
         c.memorise(v(16), v(16), "kjv").unwrap();
-        c.review(v(16), Grade::Good, c.now_s()).unwrap();
+        c.review(v(16), Grade::Good, false, c.now_s()).unwrap();
         later(&clock_b, 20);
         b.memorise(v(17), v(19), "kjv").unwrap();
         later(&clock_a, 1_000);
@@ -4889,7 +5160,7 @@ mod sync_tests {
     fn a_damaged_backup_passage_leaves_recalls_alone() {
         let (mut a, _) = device("aaaa", T0);
         a.memorise(v(16), v(17), "kjv").unwrap();
-        a.review(v(16), Grade::Good, a.now_s()).unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
         let backup = a.export_json_with("KJV", |_| None, Include::EVERYTHING).unwrap();
         let mut doc: serde_json::Value = serde_json::from_str(&backup).unwrap();
         doc["memory"][0]["last_verse"] = 15.into();
@@ -4931,7 +5202,7 @@ mod sync_tests {
         let s = StudyStore::open(&path).unwrap();
         let m = s.memorised_at(v(16)).cloned().unwrap();
         assert_eq!((m.first, m.last, m.translation.as_str(), m.schedule.reps), (v(16), v(17), "kjv", 1));
-        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good }]);
+        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good, hints: false }]);
         let c = s.changes_since(0, false);
         assert_eq!(c.memory.len(), 1);
         assert!(!c.memory[0].deleted);
@@ -4940,6 +5211,200 @@ mod sync_tests {
         assert_eq!(c.memory_reviews[0].stamp.at, 150_000);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recalls_logged_before_hints_open_without_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "bible-memory-no-hints-{}-{}",
+            std::process::id(),
+            crate::sync::new_device_id()
+        ));
+        let path = dir.join("study.sqlite");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memory_reviews(
+                    book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL,
+                    at INTEGER NOT NULL, grade INTEGER NOT NULL, id TEXT NOT NULL,
+                    last_verse INTEGER NOT NULL DEFAULT 0, translation TEXT NOT NULL DEFAULT '',
+                    updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
+                    deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(book, chapter, verse, id));
+                 INSERT INTO memory_reviews(book, chapter, verse, at, grade, id, updated_ms, device, seq)
+                 VALUES('JHN', 3, 16, 150, 3, 'r1', 150000, 'dddd', 1);",
+            )
+            .unwrap();
+        }
+        let mut s = StudyStore::open(&path).unwrap();
+        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good, hints: false }]);
+        s.memorise(v(18), v(18), "kjv").unwrap();
+        s.review(v(18), Grade::Good, true, 200).unwrap();
+        drop(s);
+        let s = StudyStore::open(&path).unwrap();
+        assert!(s.reviews(v(18))[0].hints);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A passage's schedule and progress never tell different stories.
+    fn assert_consistent(m: &Memorised) {
+        assert_eq!(m.progress.reviews, m.schedule.reps as usize, "{m:?}");
+        assert_eq!(m.is_new(), m.schedule.reps == 0, "{m:?}");
+    }
+
+    fn stored_reps(s: &StudyStore, first: VerseRef) -> u32 {
+        let conn = s.conn.as_ref().unwrap();
+        conn.query_row(
+            "SELECT reps FROM memory WHERE book = ?1 AND chapter = ?2 AND verse = ?3",
+            params![first.book.info().code, first.chapter, first.verse],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn deleting_every_recall_of_a_passage_starts_it_again() {
+        let (mut a, _) = device("aaaa", T0);
+        let (mut b, _) = device("bbbb", T0);
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
+        sync(&a, &mut b);
+        assert_eq!(b.memorised_at(v(16)).unwrap().schedule.reps, 1);
+        let mut deleted = a.changes_since(0, false);
+        deleted.memory.clear();
+        for r in &mut deleted.memory_reviews {
+            r.deleted = true;
+            r.stamp = Stamp::new(r.stamp.at + 1_000, "aaaa");
+        }
+        b.merge(&deleted, MergeMode::Sync).unwrap();
+        let m = b.memorised_at(v(16)).cloned().unwrap();
+        assert!(b.reviews(v(16)).is_empty());
+        assert_eq!((m.schedule, m.progress), (Schedule::new(m.created), Progress::NEW));
+        assert_eq!(stored_reps(&b, v(16)), 0, "the file has the fresh schedule too");
+    }
+
+    #[test]
+    fn memorising_a_passage_leaves_anothers_waiting_recalls_alone() {
+        let (mut a, _) = device("aaaa", T0);
+        let (mut b, clock_b) = device("bbbb", T0);
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
+        let mut only_reviews = a.changes_since(0, false);
+        only_reviews.memory.clear();
+        b.merge(&only_reviews, MergeMode::Sync).unwrap();
+        later(&clock_b, 10);
+        b.memorise(v(16), v(16), "kjv").unwrap();
+        let m = b.memorised_at(v(16)).cloned().unwrap();
+        assert!(m.is_new(), "a recall of the passage added on the other device isn't this one's");
+        assert_consistent(&m);
+        assert_eq!(b.reviews(v(16)).len(), 1, "it waits for its passage");
+        assert!(b.changes_since(0, false).memory_reviews.iter().all(|c| !c.deleted), "nothing retired");
+        sync(&b, &mut a);
+        sync(&a, &mut b);
+        for s in [&a, &b] {
+            let m = s.memorised_at(v(16)).unwrap();
+            assert!(m.is_new() && s.reviews(v(16)).is_empty(), "the newer passage replaced the other");
+        }
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_the_newest_recall_last() {
+        let (mut s, _) = device("aaaa", T0);
+        s.memorise(v(16), v(16), "kjv").unwrap();
+        s.memorise(v(18), v(18), "kjv").unwrap();
+        let at = s.now_s() + 86_400;
+        s.review(v(16), Grade::Good, false, at).unwrap();
+        s.review(v(18), Grade::Good, false, at).unwrap();
+        s.review(v(16), Grade::Again, false, at - 5).unwrap();
+        let grades: Vec<Grade> = s.reviews(v(16)).iter().map(|r| r.grade).collect();
+        assert_eq!(grades, [Grade::Good, Grade::Again]);
+        assert_eq!(s.reviews(v(16))[1].at, at, "never logged before the recall it follows");
+        let m = s.memorised_at(v(16)).cloned().unwrap();
+        assert!(m.is_relearning());
+        let top = s.memorised_by(MemoryOrder::Priority, at)[0].first;
+        assert_eq!(top, v(16), "Again leads");
+        s.load().unwrap();
+        assert!(s.memorised_at(v(16)).unwrap().is_relearning(), "and still after reopening");
+    }
+
+    fn is_current(s: &StudyStore, m: &Memorised) -> bool {
+        s.memorised_at(m.first)
+            .is_some_and(|c| c.is_version(m.first, m.last, &m.translation, m.created, m.version))
+    }
+
+    #[test]
+    fn a_passage_added_again_in_the_same_second_is_a_new_version() {
+        let (mut a, _) = device("aaaa", T0);
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        let first = a.memorised_at(v(16)).cloned().unwrap();
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
+        assert!(is_current(&a, &first), "a recall keeps the version");
+        a.load().unwrap();
+        assert!(is_current(&a, &first), "so does reloading");
+        a.forget(v(16)).unwrap();
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        let again = a.memorised_at(v(16)).cloned().unwrap();
+        assert_eq!(
+            (again.created, again.last, &again.translation),
+            (first.created, first.last, &first.translation)
+        );
+        assert!(!is_current(&a, &first), "a recall started on the first isn't graded as the second");
+        assert!(is_current(&a, &again));
+    }
+
+    #[test]
+    fn a_synced_replacement_is_a_new_version_with_its_own_start() {
+        let (mut a, clock_a) = device("aaaa", T0);
+        let (mut b, _) = device("bbbb", T0);
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        let before = b.memorised_at(v(16)).cloned().unwrap();
+        later(&clock_a, 1_000);
+        a.review(v(16), Grade::Good, false, a.now_s()).unwrap();
+        sync(&a, &mut b);
+        assert!(is_current(&b, &before), "a newer copy of the same passage keeps its version");
+        later(&clock_a, 10_000);
+        a.forget(v(16)).unwrap();
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        let after = b.memorised_at(v(16)).cloned().unwrap();
+        assert_eq!(after.created, a.memorised_at(v(16)).unwrap().created, "the replacement's start");
+        assert!(after.created > before.created);
+        assert!(!is_current(&b, &before), "a recall of the one replaced isn't graded");
+        assert!(after.is_new() && b.reviews(v(16)).is_empty(), "nor scheduled from its recalls");
+    }
+
+    #[test]
+    fn a_legacy_recall_stays_before_a_newer_one_in_the_same_second() {
+        let (mut s, _) = device("aaaa", T0);
+        s.memorise(v(16), v(16), "kjv").unwrap();
+        s.memorise(v(18), v(18), "kjv").unwrap();
+        s.review(v(18), Grade::Good, false, s.now_s()).unwrap();
+        // Logged by an older build, a day ahead of the clock now (set back since).
+        let legacy = s.now_s() + 86_400;
+        s.conn
+            .as_ref()
+            .unwrap()
+            .execute(
+                "INSERT INTO memory_reviews(book, chapter, verse, at, grade, id, last_verse, translation,
+                     updated_ms, device, deleted, seq, hints)
+                 VALUES('JHN', 3, 16, ?1, 3, ?2, 0, '', ?3, 'old', 0, 1, 0)",
+                params![legacy, format!("{legacy}:3:1"), legacy * 1000],
+            )
+            .unwrap();
+        s.load().unwrap();
+        s.review(v(16), Grade::Again, false, s.now_s()).unwrap();
+        let grades: Vec<Grade> = s.reviews(v(16)).iter().map(|r| r.grade).collect();
+        assert_eq!(grades, [Grade::Good, Grade::Again]);
+        assert!(s.memorised_at(v(16)).unwrap().is_relearning());
+        assert_eq!(s.memorised_by(MemoryOrder::Priority, legacy)[0].first, v(16), "Again leads");
+        s.load().unwrap();
+        let grades: Vec<Grade> = s.reviews(v(16)).iter().map(|r| r.grade).collect();
+        assert_eq!(grades, [Grade::Good, Grade::Again], "and still after reopening");
+        assert!(s.memorised_at(v(16)).unwrap().is_relearning());
     }
 
     #[test]
@@ -4977,6 +5442,82 @@ mod sync_tests {
         drop(s);
         let s = StudyStore::open(&path).unwrap();
         assert_eq!(s.reviews(v(16)).len(), 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_passage_added_again_in_the_same_second_is_a_new_version_after_syncing() {
+        let (mut a, _) = device("aaaa", T0);
+        let (mut b, _) = device("bbbb", T0);
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        let before = b.memorised_at(v(16)).cloned().unwrap();
+        a.forget(v(16)).unwrap();
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        let after = b.memorised_at(v(16)).cloned().unwrap();
+        assert_eq!(after.created, before.created, "added in the same second");
+        assert_ne!(after.instance_id, before.instance_id);
+        assert!(!is_current(&b, &before), "a recall started on the first isn't graded as the second");
+        assert!(is_current(&b, &after));
+    }
+
+    #[test]
+    fn a_synced_replacement_drops_recalls_of_the_one_it_replaced() {
+        let (mut a, clock_a) = device("aaaa", T0);
+        let (mut b, clock_b) = device("bbbb", T0);
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        later(&clock_b, 1_000);
+        b.review(v(16), Grade::Easy, false, b.now_s()).unwrap();
+        later(&clock_a, 2_000);
+        a.forget(v(16)).unwrap();
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        let m = b.memorised_at(v(16)).cloned().unwrap();
+        assert!(m.is_new() && b.reviews(v(16)).is_empty(), "the replacement inherits no grade: {m:?}");
+        sync(&b, &mut a);
+        sync(&a, &mut b);
+        for s in [&a, &b] {
+            let m = s.memorised_at(v(16)).unwrap();
+            assert!(m.is_new() && s.reviews(v(16)).is_empty());
+            assert_eq!(m.schedule, Schedule::new(m.created));
+        }
+    }
+
+    const DAY_MS: i64 = 86_400_000;
+
+    #[test]
+    fn a_recall_after_the_clock_is_set_back_from_far_ahead_goes_last() {
+        let dir = std::env::temp_dir().join(format!(
+            "bible-rollback-{}-{}",
+            std::process::id(),
+            sync::new_device_id()
+        ));
+        let path = dir.join("study.sqlite");
+        let ahead = 3 * DAY_MS;
+        {
+            let mut s = StudyStore::open(&path).unwrap();
+            s.set_clock(Arc::new(move || sync::now_ms() + ahead));
+            s.memorise(v(16), v(16), "kjv").unwrap();
+            s.memorise(v(18), v(18), "kjv").unwrap();
+            s.review(v(16), Grade::Easy, false, s.now_s()).unwrap();
+            s.review(v(18), Grade::Good, false, s.now_s()).unwrap();
+        }
+        let mut s = StudyStore::open(&path).unwrap();
+        s.review(v(16), Grade::Again, false, s.now_s()).unwrap();
+        let log = s.reviews(v(16));
+        let grades: Vec<Grade> = log.iter().map(|r| r.grade).collect();
+        assert_eq!(grades, [Grade::Easy, Grade::Again]);
+        let m = s.memorised_at(v(16)).cloned().unwrap();
+        assert!(m.is_relearning());
+        let now = log[1].at;
+        assert_eq!(s.memorised_by(MemoryOrder::Priority, now)[0].first, v(16), "Again leads");
+        s.load().unwrap();
+        let grades: Vec<Grade> = s.reviews(v(16)).iter().map(|r| r.grade).collect();
+        assert_eq!(grades, [Grade::Easy, Grade::Again], "and still after reopening");
+        assert!(s.memorised_at(v(16)).unwrap().is_relearning());
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

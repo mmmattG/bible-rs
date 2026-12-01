@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use bible_core::library::{Chapter, Library};
-use bible_core::memory::{Grade, Memorised, Reveal, interval_label};
+use bible_core::memory::{Grade, Memorised, Reveal};
 use eframe::egui::{Color32, Id, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
 use eframe::epaint::TextShape;
 use eframe::epaint::text::Galley;
@@ -43,9 +43,15 @@ struct Built {
 
 pub struct Recall {
     pub passage: Memorised,
-    /// Which of the session's passages this is (from 1), and how many it has.
+    /// Where it is in the session's queue (from 0).
     pub index: usize,
-    pub total: usize,
+    /// Whether hidden words show their first letters: as this passage's last recall did.
+    pub letters: bool,
+    /// Whether any of the passage has shown, even if hidden again or restarted in another
+    /// translation since.
+    ever_started: bool,
+    /// Whether hints showed once the passage began to show.
+    used_hints: bool,
     position: f32,
     velocity: f32,
     target: Option<f32>,
@@ -60,11 +66,14 @@ pub struct Recall {
 }
 
 impl Recall {
-    pub fn new(passage: Memorised, index: usize, total: usize) -> Self {
+    pub fn new(passage: Memorised, index: usize) -> Self {
+        let letters = passage.progress.hints;
         Self {
             passage,
             index,
-            total,
+            letters,
+            ever_started: false,
+            used_hints: false,
             position: 0.0,
             velocity: 0.0,
             target: None,
@@ -127,6 +136,20 @@ impl Recall {
         self.position > 0.01
     }
 
+    /// Whether the grade records hints: they showed at some point after the passage began to
+    /// show, or show now.
+    pub fn used_hints(&self) -> bool {
+        self.used_hints || self.letters
+    }
+
+    /// Called whenever the reveal moves.
+    fn note_progress(&mut self) {
+        if self.started() {
+            self.ever_started = true;
+            self.used_hints |= self.letters;
+        }
+    }
+
     pub fn done(&self) -> bool {
         self.reveal().is_some_and(|r| r.is_done(self.shown()))
     }
@@ -158,6 +181,15 @@ impl Recall {
         self.animate_to(target);
     }
 
+    /// Shows or hides first letters. Before anything is revealed this only picks how to start;
+    /// once words have shown, hints turned on at any point count for the grade.
+    pub fn toggle_hints(&mut self) {
+        self.letters = !self.letters;
+        if self.letters && self.ever_started {
+            self.used_hints = true;
+        }
+    }
+
     /// Hides the passage again.
     pub fn reset(&mut self) {
         self.animate_to(0.0);
@@ -170,6 +202,7 @@ impl Recall {
         let before = self.position;
         self.position = (from + (x - x0) * end / (SWIPE * width.max(200.0))).clamp(0.0, end);
         self.track(before, dt);
+        self.note_progress();
     }
 
     /// A two-finger swipe moved the reveal in the last moment.
@@ -183,6 +216,7 @@ impl Recall {
         let before = self.position;
         self.position = (self.position + dx * end / (SWIPE * width.max(200.0))).clamp(0.0, end);
         self.track(before, dt);
+        self.note_progress();
         self.swiped_at = Some(now);
     }
 
@@ -223,6 +257,7 @@ impl Recall {
         if reduce_motion {
             self.position = target;
             self.target = None;
+            self.note_progress();
             return false;
         }
         let dt = dt.min(1.0 / 30.0);
@@ -231,6 +266,7 @@ impl Recall {
         let force = stiffness * (target - self.position) - damping * self.velocity;
         self.velocity += force * dt;
         self.position += self.velocity * dt;
+        self.note_progress();
         if (target - self.position).abs() < 0.01 && self.velocity.abs() < 0.05 {
             self.position = target;
             self.velocity = 0.0;
@@ -241,16 +277,9 @@ impl Recall {
     }
 
     /// Paints a block of verse text holding some of the passage: its words faded by the reveal
-    /// (first letters as hints, with `letters`), and the rest of the chapter dimmed.
-    pub fn paint_block(
-        &self,
-        painter: &Painter,
-        block: &Block,
-        at: Pos2,
-        p: &Palette,
-        em: f32,
-        letters: bool,
-    ) {
+    /// (first letters as hints, with [`Recall::letters`]), and the rest of the chapter dimmed.
+    pub fn paint_block(&self, painter: &Painter, block: &Block, at: Pos2, p: &Palette, em: f32) {
+        let letters = self.letters;
         let Some(b) = &self.built else {
             paint_dimmed(painter, at, &block.galley, p.ink);
             return;
@@ -338,23 +367,12 @@ pub fn paint_dimmed(painter: &Painter, at: Pos2, galley: &Arc<Galley>, color: Co
 }
 
 /// The bar along the reader's foot while recalling: back, the passage, what to do, and once it is
-/// all shown, the grades, each with when the passage would come back.
-pub fn bar(
-    recall: &Recall,
-    ui: &mut Ui,
-    rect: Rect,
-    p: &Palette,
-    letters: bool,
-    study: &bible_core::study::StudyStore,
-    actions: &mut Vec<Action>,
-) {
+/// all shown, the four grades.
+pub fn bar(recall: &Recall, ui: &mut Ui, rect: Rect, p: &Palette, actions: &mut Vec<Action>) {
     let painter = ui.painter().clone();
     let font = text::UI.font();
     let reference =
         painter.layout_no_wrap(recall.passage.reference(), theme::ui_semibold(text::UI.size), p.ink);
-    let count = (recall.total > 1).then(|| {
-        painter.layout_no_wrap(format!("{} of {}", recall.index, recall.total), font.clone(), p.ink_3)
-    });
     let done = recall.done();
     let unavailable = recall.unavailable();
     let status = if unavailable {
@@ -368,32 +386,18 @@ pub fn bar(
     };
     let status = painter.layout_no_wrap(status.to_string(), font, p.ink_2);
 
-    let now = bible_core::study::now();
-    let schedule =
-        study.memorised_at(recall.passage.first).map(|m| m.schedule).unwrap_or(recall.passage.schedule);
-    let due = schedule.preview(now);
-    let labels: Vec<String> = Grade::ALL
-        .iter()
-        .zip(due)
-        .map(|(g, d)| format!("{} · {}", g.name(), interval_label(now, d)))
-        .collect();
-    let hints = if letters { "Hints: first letters" } else { "Hints: none" };
-    // `short`: the grades without when each brings the passage back, for a narrow window.
-    let buttons_for = |short: bool| -> Vec<(Button<'_>, Action)> {
-        if unavailable {
-            return vec![(Button::new(Kind::Primary, "Skip").small(), Action::SkipRecall)];
-        }
-        if !done {
-            return vec![(Button::new(Kind::Plain, hints).small(), Action::ToggleRecallHints)];
-        }
+    let hints = if recall.letters { "Hints: first letters" } else { "Hints: none" };
+    let buttons: Vec<(Button<'_>, Action)> = if unavailable {
+        vec![(Button::new(Kind::Primary, "Skip").small(), Action::SkipRecall)]
+    } else if !done {
+        vec![(Button::new(Kind::Plain, hints).small(), Action::ToggleRecallHints)]
+    } else {
         Grade::ALL
             .iter()
-            .zip(&labels)
-            .map(|(g, label)| {
+            .map(|g| {
                 // Good is what Return gives.
                 let kind = if *g == Grade::Good { Kind::Primary } else { Kind::Secondary };
-                let text = if short { g.name() } else { label.as_str() };
-                (Button::new(kind, text).small(), Action::RecallGrade(Some(*g)))
+                (Button::new(kind, g.name()).small(), Action::RecallGrade(Some(*g)))
             })
             .collect()
     };
@@ -402,34 +406,20 @@ pub fn bar(
     let gap = 12.0;
     let pad = 12.0;
     let back_w = back.width(&painter);
-    let row_w = |buttons: &[(Button<'_>, Action)]| {
-        buttons.iter().map(|(b, _)| b.width(&painter)).sum::<f32>()
-            + 6.0 * buttons.len().saturating_sub(1) as f32
-    };
-    let title_w = 10.0 + reference.size().x + count.as_ref().map_or(0.0, |c| 8.0 + c.size().x) + gap * 1.5;
-    let status_w = gap * 1.5 + status.size().x;
-    // In a narrow window the instruction goes first, then when each grade comes back, then the
-    // reference, so nothing overlaps.
-    let room = rect.width() - 32.0;
-    let mut buttons = buttons_for(false);
-    let mut show_status = true;
-    let mut show_title = true;
-    if pad * 2.0 + back_w + title_w + status_w + row_w(&buttons) > room {
-        show_status = false;
-    }
-    if !show_status && pad * 2.0 + back_w + title_w + row_w(&buttons) > room {
-        buttons = buttons_for(true);
-    }
-    if !show_status && pad * 2.0 + back_w + title_w + row_w(&buttons) > room {
-        show_title = false;
-    }
     let widths: Vec<f32> = buttons.iter().map(|(b, _)| b.width(&painter)).collect();
+    let row_w = widths.iter().sum::<f32>() + 6.0 * widths.len().saturating_sub(1) as f32;
+    let title_w = 10.0 + reference.size().x + gap * 1.5;
+    let status_w = gap * 1.5 + status.size().x;
+    // In a narrow window the instruction goes first, then the reference, so nothing overlaps.
+    let room = rect.width() - 32.0;
+    let show_status = pad * 2.0 + back_w + title_w + status_w + row_w <= room;
+    let show_title = show_status || pad * 2.0 + back_w + title_w + row_w <= room;
     let w = (pad * 2.0
         + back_w
         + if show_title { title_w } else { gap }
         + if show_status { status_w } else { 0.0 }
-        + row_w(&buttons))
-    .min(room);
+        + row_w)
+        .min(room);
     let h = 48.0;
     let panel = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 24.0 - h / 2.0), vec2(w, h));
     let radius = h / 2.0;
@@ -441,22 +431,15 @@ pub fn bar(
     ui.interact(panel, Id::unique("recall-bar"), Sense::click_and_drag());
     let cy = panel.center().y;
     let (back_rect, back_resp) = back.show_left(ui, p, panel.left() + pad, cy, Id::unique("recall-back"));
-    if back_resp.on_hover_text("Back to reading (Esc)").clicked() {
+    if back_resp.on_hover_text("Back (Esc)").clicked() {
         actions.push(Action::EndRecall);
     }
     if show_title {
-        let mut x = back_rect.right() + 10.0;
+        let x = back_rect.right() + 10.0;
         let rw = reference.size().x;
         painter.galley(pos2(x, cy - reference.size().y / 2.0), reference, p.ink);
-        x += rw;
-        if let Some(c) = count {
-            x += 8.0;
-            let cw = c.size().x;
-            painter.galley(pos2(x, cy - c.size().y / 2.0), c, p.ink_3);
-            x += cw;
-        }
         if show_status {
-            x += gap * 1.5;
+            let x = x + rw + gap * 1.5;
             painter.galley(pos2(x, cy - status.size().y / 2.0), status, p.ink_2);
         }
     }
@@ -465,7 +448,6 @@ pub fn bar(
     for (i, (button, action)) in buttons.iter().enumerate().rev() {
         right -= 6.0;
         let (_, resp) = button.show_right(ui, p, right, cy, Id::unique(("recall-bar", i)));
-        let resp = if done { resp.on_hover_text(&labels[i]) } else { resp };
         right -= widths[i];
         if resp.clicked() {
             actions.push(action.clone());

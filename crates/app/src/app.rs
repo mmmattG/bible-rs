@@ -67,8 +67,6 @@ pub struct Settings {
     pub pinned_books: Vec<u8>,
     /// The sidebar's books in their testaments, or in the canon's sections.
     pub book_grouping: BookGrouping,
-    /// A recall hints at hidden words with their first letters, rather than showing nothing.
-    pub recall_letters: bool,
     /// Data → Study Library (beta): the folder the study syncs with, if any.
     pub study_library: Option<String>,
 }
@@ -107,7 +105,6 @@ impl Default for Settings {
             onboarded: false,
             pinned_books: Vec::new(),
             book_grouping: BookGrouping::Testament,
-            recall_letters: true,
             study_library: None,
         }
     }
@@ -270,6 +267,21 @@ pub struct Startup {
     pub frames: u32,
 }
 
+/// Memorised passages being recalled one after another.
+struct RecallSession {
+    queue: Vec<bible_core::memory::Memorised>,
+    /// Again brings a passage back at the end; a single passage ends on any grade.
+    repeat_again: bool,
+    origin: RecallOrigin,
+}
+
+/// Where a recall was started from: the page (and its filter) and the reading place it returns to.
+struct RecallOrigin {
+    page: crate::pages::Page,
+    query: String,
+    place: (ChapterIdx, u8),
+}
+
 /// A message toast. `id` names its area for as long as it shows, so a toast keeps its own place
 /// and size when one below it goes.
 struct Toast {
@@ -334,8 +346,8 @@ pub struct BibleApp {
     sidebar_probe: Option<crate::probe::SidebarProbe>,
     reading: crate::reading::Tracker,
     verse_menu: Option<crate::verse_menu::VerseMenu>,
-    /// The memorised passages being recalled this session, in order.
-    recall_queue: Vec<bible_core::memory::Memorised>,
+    /// The memorised passages being recalled, and where the recall was started from.
+    recall_session: Option<RecallSession>,
     note_popover: Option<NotePopover>,
     /// The first-launch screens, until they are done.
     onboarding: Option<crate::onboarding::Onboarding>,
@@ -479,7 +491,7 @@ impl BibleApp {
             sidebar_probe: crate::probe::SidebarProbe::from_env(),
             reading: Default::default(),
             verse_menu: None,
-            recall_queue: Vec::new(),
+            recall_session: None,
             note_popover: None,
             onboarding,
             import_sheet: None,
@@ -711,32 +723,52 @@ impl BibleApp {
         });
     }
 
+    /// Recalls `queue` in the reader, one passage after another, returning afterwards to the page
+    /// and reading place it started from. With `repeat_again`, Again brings a passage back later.
+    fn start_session(
+        &mut self,
+        ctx: &egui::Context,
+        queue: Vec<bible_core::memory::Memorised>,
+        repeat_again: bool,
+    ) {
+        if queue.is_empty() {
+            self.toast(ctx, "Select verses and press M to memorise them");
+            return;
+        }
+        // Started again mid-recall (from the palette, say): still returns to where the first began.
+        let origin = match self.recall_session.take() {
+            Some(session) => session.origin,
+            None => {
+                RecallOrigin { page: self.pages.page, query: self.pages.query.clone(), place: self.here() }
+            }
+        };
+        self.recall_session = Some(RecallSession { queue, repeat_again, origin });
+        self.start_recall(0);
+    }
+
     /// Recalls the session's passage `i` in the reader, in the translation being read.
     fn start_recall(&mut self, i: usize) {
-        let Some(m) = self.recall_queue.get(i).cloned() else { return };
+        let Some(m) = self.recall_session.as_ref().and_then(|s| s.queue.get(i)).cloned() else { return };
         self.pages.open(crate::pages::Page::Reader);
         self.reader.set_selection(None);
         let (first, last) = (m.first, m.last);
-        self.reader.recall = Some(crate::reader::recall::Recall::new(m, i + 1, self.recall_queue.len()));
+        self.reader.recall = Some(crate::reader::recall::Recall::new(m, i));
         self.reader.jump_centered(first.chapter_idx(), first.verse, last.verse, false);
     }
 
     /// Recalls the session's passage `i`, or past its last, ends the session.
     fn next_recall(&mut self, ctx: &egui::Context, i: usize) {
-        if i < self.recall_queue.len() {
+        if self.recall_session.as_ref().is_some_and(|s| i < s.queue.len()) {
             self.start_recall(i);
             return;
         }
-        let mut firsts: Vec<_> = self.recall_queue.iter().map(|m| m.first).collect();
-        firsts.sort();
-        firsts.dedup();
-        let n = firsts.len();
         self.apply_one(ctx, Action::EndRecall);
-        match n {
-            0 => {}
-            1 => self.toast(ctx, "Recalled 1 passage"),
-            n => self.toast(ctx, format!("Recalled {n} passages")),
-        }
+    }
+
+    /// Ends a recall without going anywhere: something else is taking the reader's place.
+    fn stop_recall(&mut self) {
+        self.reader.recall = None;
+        self.recall_session = None;
     }
 
     fn apply(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
@@ -777,20 +809,23 @@ impl BibleApp {
     }
 
     fn apply_one(&mut self, ctx: &egui::Context, a: Action) {
-        // Going somewhere else ends a recall.
+        // Back leaves a recall for where it began; going anywhere else just ends it.
+        if self.reader.recall.is_some() && a == Action::Back {
+            self.apply_one(ctx, Action::EndRecall);
+            return;
+        }
         if self.reader.recall.is_some()
             && matches!(
                 a,
                 Action::Jump { .. }
                     | Action::OpenLink(_)
-                    | Action::Back
                     | Action::Forward
                     | Action::PrevChapter
                     | Action::NextChapter
                     | Action::OpenPage(_)
             )
         {
-            self.apply_one(ctx, Action::EndRecall);
+            self.stop_recall();
         }
         match a {
             Action::Jump { chapter, verse, flash } => {
@@ -967,22 +1002,33 @@ impl BibleApp {
                 }
             }
             Action::StartRecall => {
-                let due: Vec<_> = self.study.due(crate::time::end_of_today()).into_iter().cloned().collect();
-                self.recall_queue = if due.is_empty() {
-                    // Nothing due: practise them all early, soonest due first.
-                    let all: Vec<_> = self.study.memorised().into_iter().cloned().collect();
-                    if all.is_empty() {
-                        self.toast(ctx, "Select verses and press M to memorise them");
-                        return;
-                    }
-                    self.toast(ctx, "Nothing is due, so this is extra practice");
-                    all
-                } else {
-                    due
-                };
-                // Back returns to where you were reading.
-                self.history.push(self.here());
-                self.start_recall(0);
+                let now = bible_core::study::now();
+                let passages = self.study.memorised_by(self.pages.memory.order(), now);
+                let queue = crate::pages::memory::practice(passages, now).into_iter().cloned().collect();
+                self.start_session(ctx, queue, true);
+            }
+            Action::PractisePassages(firsts) => {
+                if firsts.is_empty() {
+                    self.toast(ctx, "No passages match the filter");
+                    return;
+                }
+                let queue = firsts.iter().filter_map(|v| self.study.memorised_at(*v).cloned()).collect();
+                self.start_session(ctx, queue, true);
+            }
+            Action::RecallPassage(first) => {
+                let queue: Vec<_> = self.study.memorised_at(first).cloned().into_iter().collect();
+                self.start_session(ctx, queue, false);
+            }
+            Action::ForgetPassage(first) => {
+                let Some(m) = self.study.memorised_at(first).cloned() else { return };
+                match self.study.forget(m.first) {
+                    Ok(()) => self.toast_keyed(
+                        ctx,
+                        format!("memorise {}", m.first),
+                        format!("Stopped memorising {}", m.reference()),
+                    ),
+                    Err(e) => self.toast(ctx, format!("Couldn't save: {e:#}")),
+                }
             }
             Action::Recall(step) => {
                 if let Some(r) = &mut self.reader.recall {
@@ -994,42 +1040,67 @@ impl BibleApp {
                 if !r.done() {
                     return;
                 }
-                let (first, index, grade) =
-                    (r.passage.first, r.index, grade.unwrap_or(bible_core::memory::Grade::Good));
-                // Erased or replaced (by an import, say) since the recall began: nothing to grade.
-                if self.study.memorised_at(first).is_none_or(|m| (m.first, m.last) != (first, r.passage.last))
-                {
-                    self.apply_one(ctx, Action::EndRecall);
+                let (first, index, hints, grade) = (
+                    r.passage.first,
+                    r.index,
+                    r.used_hints(),
+                    grade.unwrap_or(bible_core::memory::Grade::Good),
+                );
+                // Erased or replaced (by an import, say) since the recall began: the grade belongs
+                // to neither, so this recall just ends and the session goes on.
+                let p = &r.passage;
+                let current = self
+                    .study
+                    .memorised_at(first)
+                    .is_some_and(|m| m.is_version(p.first, p.last, &p.translation, p.created, p.version));
+                if !current {
+                    self.toast(
+                        ctx,
+                        format!("{} changed meanwhile, so this recall wasn't saved", p.reference()),
+                    );
+                    self.next_recall(ctx, index + 1);
                     return;
                 }
-                if let Err(e) = self.study.review(first, grade, bible_core::study::now()) {
+                if let Err(e) = self.study.review(first, grade, hints, bible_core::study::now()) {
                     // Stays on the passage, to grade again.
                     self.toast(ctx, format!("Couldn't save: {e:#}"));
                     return;
                 }
-                // Again stays due: it comes back at the end of this session.
+                // Again leaves it suggested: in a session it comes back at the end.
                 if grade == bible_core::memory::Grade::Again
-                    && let Some(m) = self.study.memorised_at(first)
+                    && let Some(m) = self.study.memorised_at(first).cloned()
+                    && let Some(session) = self.recall_session.as_mut().filter(|s| s.repeat_again)
                 {
-                    self.recall_queue.push(m.clone());
+                    session.queue.push(m);
                 }
-                self.next_recall(ctx, index);
+                self.next_recall(ctx, index + 1);
             }
             Action::SkipRecall => {
                 let Some(r) = &self.reader.recall else { return };
                 if !r.unavailable() {
                     return;
                 }
-                // Dropped from this session only: it stays due.
-                let index = r.index - 1;
-                self.recall_queue.remove(index);
+                // Dropped from this session only.
+                let index = r.index;
+                if let Some(s) = &mut self.recall_session {
+                    s.queue.remove(index);
+                }
                 self.next_recall(ctx, index);
             }
             Action::EndRecall => {
-                self.reader.recall = None;
-                self.recall_queue.clear();
+                let origin = self.recall_session.take().map(|s| s.origin);
+                self.stop_recall();
+                if let Some(RecallOrigin { page, query, place: (c, v) }) = origin {
+                    self.reader.jump(c, Some(v), false);
+                    self.pages.open(page);
+                    self.pages.query = query;
+                }
             }
-            Action::ToggleRecallHints => self.settings.recall_letters = !self.settings.recall_letters,
+            Action::ToggleRecallHints => {
+                if let Some(r) = &mut self.reader.recall {
+                    r.toggle_hints();
+                }
+            }
             Action::PinBook(b) => self.settings.pin_book(b),
             Action::UnpinBook(b) => self.settings.unpin_book(b),
             Action::ToggleBookmark => {
@@ -1702,8 +1773,8 @@ impl BibleApp {
         let nav = [
             CapsuleButton {
                 tooltip: "Back (⌘[)",
-                // From a page, Back returns to the reader.
-                enabled: self.history.can_back() || !self.pages.reader(),
+                // From a page, Back returns to the reader; recalling, to where the recall began.
+                enabled: self.history.can_back() || !self.pages.reader() || self.reader.recall.is_some(),
                 on: false,
                 icon: crate::icons::chevron_left,
             },
@@ -2907,7 +2978,6 @@ impl eframe::App for BibleApp {
                 online_generation: &self.online_gen,
                 toolbar: top,
                 resizing: self.sidebar_motion.moving(),
-                recall_letters: self.settings.recall_letters,
                 reduce_motion: self.settings.reduce_motion,
             };
             let mut reader_ui = ui.new_child(egui::UiBuilder::new().max_rect(reader_rect));

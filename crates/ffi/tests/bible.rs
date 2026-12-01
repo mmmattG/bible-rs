@@ -338,16 +338,29 @@ fn memorising_and_recall_plans() {
         (m.reference.as_str(), m.translation.as_str(), m.chapter_index),
         ("John 3:16–17", "kjv", index("jn 3"))
     );
-    assert_eq!(m.recall_chance, None, "not recalled yet");
+    assert_eq!((m.mastery, m.fluency, m.suggested, m.default_hints), (None, MemoryFluency::New, true, true));
     let marks = bible.marks("kjv".into(), index("jn 3"));
     assert!(marks.iter().any(|m| m.verse == 16 && m.memorised), "the passage's first verse is marked");
     assert!(!marks.iter().any(|m| m.verse == 17 && m.memorised));
-    bible.review(JOHN_3_16, RecallGrade::Good).unwrap();
-    for order in [MemoryOrder::Fading, MemoryOrder::Bible] {
+    bible.review(JOHN_3_16, RecallGrade::Good, true).unwrap();
+    for order in [MemoryOrder::Priority, MemoryOrder::Bible] {
         let passages = bible.memorised_passages(order);
         assert_eq!(passages.len(), 1);
-        assert_eq!(passages[0].recall_chance, Some(1.0), "just recalled");
+        let m = &passages[0];
+        assert!(m.mastery.is_some_and(|x| x > 0.0 && x < 1.0), "just recalled: {m:?}");
+        assert_eq!((m.suggested, m.relearning, m.fluency), (false, false, MemoryFluency::Effortful));
+        assert!(m.default_hints, "hints until a recall goes without them");
     }
+    let hinted = bible.memorised_at(JOHN_3_16).unwrap().mastery.unwrap();
+    bible.review(JOHN_3_16, RecallGrade::Good, false).unwrap();
+    let m = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(m.mastery.unwrap() >= hinted, "letting go of hints doesn't empty the ring");
+    assert!(!m.default_hints, "the next recall goes without hints too");
+    bible.review(JOHN_3_16, RecallGrade::Again, false).unwrap();
+    let m = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(m.suggested && m.relearning, "Again stays suggested: {m:?}");
+    assert!(m.mastery.unwrap() >= 0.08, "a sliver still shows");
+    assert_eq!(m.fluency, MemoryFluency::Effortful);
     bible.forget(JOHN_3_16).unwrap();
     assert!(bible.memorised_at(JOHN_3_16).is_none());
 
@@ -367,6 +380,38 @@ fn memorising_and_recall_plans() {
     assert!(plan.verses[0].places[1] < 0.0, "a space has no place");
     assert!(plan.verses[0].first_letters[at as usize]);
     assert_eq!(plan.end, plan.phrases[1].stop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_recall_of_a_replaced_passage_is_not_graded() {
+    let (bible, dir) = open("memory-version");
+    let v17 = VerseRef { verse: 17, ..JOHN_3_16 };
+    bible.memorise(JOHN_3_16, v17, "kjv".into()).unwrap();
+    let recalled = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(recalled.created > 0);
+    assert!(bible.review_passage(recalled.clone(), RecallGrade::Good, false).unwrap());
+    assert!(bible.memorised_at(JOHN_3_16).unwrap().mastery.is_some());
+
+    // Replaced while the recall was open (a sync, say): its grade doesn't go to the new one.
+    bible.memorise(JOHN_3_16, JOHN_3_16, "kjv".into()).unwrap();
+    assert!(!bible.review_passage(recalled.clone(), RecallGrade::Again, false).unwrap());
+    let replacement = bible.memorised_at(JOHN_3_16).unwrap();
+    assert_eq!((replacement.mastery, replacement.relearning), (None, false));
+    assert!(bible.review_passage(replacement.clone(), RecallGrade::Good, false).unwrap());
+
+    bible.forget(JOHN_3_16).unwrap();
+    assert!(!bible.review_passage(replacement, RecallGrade::Good, false).unwrap());
+
+    // Added again at once, the same range and translation in the same second: still a new one.
+    bible.memorise(JOHN_3_16, JOHN_3_16, "kjv".into()).unwrap();
+    let recalled = bible.memorised_at(JOHN_3_16).unwrap();
+    bible.forget(JOHN_3_16).unwrap();
+    bible.memorise(JOHN_3_16, JOHN_3_16, "kjv".into()).unwrap();
+    let again = bible.memorised_at(JOHN_3_16).unwrap();
+    assert_ne!(again.version, recalled.version);
+    assert!(!bible.review_passage(recalled, RecallGrade::Again, false).unwrap());
+    assert!(!bible.memorised_at(JOHN_3_16).unwrap().relearning);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -416,14 +461,16 @@ fn a_study_library_folder_carries_memorised_passages_between_devices() {
     let m = mac.memorised_at(JOHN_3_16).unwrap();
     assert_eq!((m.reference.as_str(), m.translation.as_str()), ("John 3:16–17", "kjv"));
 
-    phone.review(JOHN_3_16, RecallGrade::Good).unwrap();
+    phone.review(JOHN_3_16, RecallGrade::Good, false).unwrap();
     let r = phone.sync_study_library(path.clone()).unwrap();
     assert_eq!((r.read, r.written), (0, 2));
     let r = mac.sync_study_library(path.clone()).unwrap();
     assert_eq!((r.read, r.changed), (1, 2));
-    let passages = mac.memorised_passages(MemoryOrder::Fading);
+    let passages = mac.memorised_passages(MemoryOrder::Priority);
     assert_eq!(passages.len(), 1);
-    assert!(passages[0].recall_chance.is_some(), "the phone's recall came across");
+    assert!(passages[0].mastery.is_some(), "the phone's recall came across");
+    assert!(!passages[0].default_hints, "and that it went without hints");
+    assert_eq!(passages[0].fluency, MemoryFluency::Clean);
 
     phone.forget(JOHN_3_16).unwrap();
     let r = phone.sync_study_library(path.clone()).unwrap();

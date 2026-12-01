@@ -239,49 +239,123 @@ final class BibleUITests: XCTestCase {
         start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.2)
     }
 
-    func testMemoryListsPassagesByReferenceAndShowsRecallChanceOnceGraded() {
+    func testMemoryPutsSuggestedFirstAndRecallsTheTappedPassageAlone() {
         memorise("John 1:1")
         memorise("John 1:3")
         openMemory()
-        XCTAssertEqual(app.segmentedControls.buttons["Fading"].isSelected, true, "the default order")
+        XCTAssertEqual(app.segmentedControls.buttons["Priority"].isSelected, true, "the default order")
+        let first = app.buttons["memory-John 1:1"]
         let third = app.buttons["memory-John 1:3"]
         XCTAssertTrue(third.waitForExistence(timeout: 3))
-        XCTAssertTrue(third.label.contains("Not recalled yet"), third.label)
+        XCTAssertEqual(third.label, "John 1:3")
         XCTAssertFalse(third.label.contains("All things"), "the list gave the passage away")
+        XCTAssertEqual(third.value as? String, "Suggested, New")
+        XCTAssertTrue(app.staticTexts["Suggested"].exists)
+        XCTAssertFalse(app.staticTexts["Steady"].exists, "an empty section stays hidden")
+        XCTAssertEqual(app.buttons["practise"].label, "Practise")
+        app.segmentedControls.buttons["Bible order"].tap()
+        XCTAssertTrue(app.buttons["practise-John"].waitForExistence(timeout: 3))
+        XCTAssertEqual(app.buttons["practise-John"].label, "Practise John", "the book has suggested passages")
+        app.segmentedControls.buttons["Priority"].tap()
 
         third.tap()
-        XCTAssertTrue(app.staticTexts["John 1:3"].waitForExistence(timeout: 3), "recall starts at the passage tapped")
-        XCTAssertFalse(app.staticTexts["1 of 2"].exists, "it goes down the list from there")
+        XCTAssertTrue(app.staticTexts["John 1:3"].waitForExistence(timeout: 3), "recalls the passage tapped")
+        XCTAssertFalse(app.staticTexts["1 of 2"].exists, "no counter")
         revealRecall()
         let good = app.buttons["grade-Good"]
         XCTAssertTrue(good.waitForExistence(timeout: 3))
         XCTAssertEqual(good.label, "Good", "no date on the grade")
         good.tap()
-        XCTAssertTrue(app.staticTexts["Recalled 1 passage"].waitForExistence(timeout: 3))
 
-        openMemory()
-        let first = app.buttons["memory-John 1:1"]
-        XCTAssertTrue(first.waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["memory-John 1:3"].label.contains("100%"))
-        XCTAssertLessThan(first.frame.minY, app.buttons["memory-John 1:3"].frame.minY, "never recalled leads")
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 3), "back to Memory once graded")
+        XCTAssertFalse(app.buttons["end-recall"].exists, "just the passage tapped")
+        XCTAssertTrue(third.waitForExistence(timeout: 3))
+        XCTAssertEqual(third.value as? String, "Steady, Effortful", "recalled with hints, so still effortful")
+        XCTAssertTrue(app.staticTexts["Steady"].exists)
+        XCTAssertLessThan(first.frame.minY, third.frame.minY, "suggested leads")
+        for text in ["%", "was at", "Recalled"] {
+            let shown = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+            XCTAssertFalse(shown.exists, "no \(text)")
+        }
 
-        app.buttons["recall"].tap()
-        XCTAssertTrue(app.staticTexts["1 of 2"].waitForExistence(timeout: 3))
+        app.buttons["practise"].tap()
+        XCTAssertTrue(app.staticTexts["John 1:1"].waitForExistence(timeout: 3), "only what's suggested")
         revealRecall()
         XCTAssertTrue(good.waitForExistence(timeout: 3))
         good.tap()
-        XCTAssertTrue(app.staticTexts["2 of 2"].waitForExistence(timeout: 3))
-        revealRecall()
-        XCTAssertTrue(good.waitForExistence(timeout: 3))
-        good.tap()
-        XCTAssertTrue(app.staticTexts["John 1:3 was at 100%"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 3), "the queue ends in Memory")
+        XCTAssertTrue(app.buttons["practise"].waitForExistence(timeout: 3))
+        XCTAssertEqual(app.buttons["practise"].label, "Practise all", "nothing is suggested")
 
-        openMemory()
         app.segmentedControls.buttons["Bible order"].tap()
         XCTAssertTrue(app.staticTexts["John"].waitForExistence(timeout: 3), "grouped under the book")
-        XCTAssertTrue(app.buttons["memory-John 1:1"].label.contains("1:1"))
-        XCTAssertLessThan(
-            app.buttons["memory-John 1:1"].frame.minY, app.buttons["memory-John 1:3"].frame.minY)
+        XCTAssertTrue(app.buttons["practise-John"].exists)
+        XCTAssertEqual(app.buttons["practise-John"].label, "Practise all of John", "nothing in the book is suggested")
+        XCTAssertEqual(first.label, "John 1:1")
+        XCTAssertLessThan(first.frame.minY, third.frame.minY)
+
+        app.buttons["practise-John"].tap()
+        XCTAssertTrue(app.staticTexts["John 1:1"].waitForExistence(timeout: 3), "the book from its start")
+        app.buttons["end-recall"].tap()
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 3), "Back returns to Memory")
+    }
+
+    func testRecallHintsBelongToThePassageAndCountOnceShown() {
+        memorise("John 1:1")
+        openMemory()
+        let row = app.buttons["memory-John 1:1"]
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        row.tap()
+        let hints = app.buttons["recall-hints"]
+        XCTAssertTrue(hints.waitForExistence(timeout: 3))
+        XCTAssertEqual(hints.value as? String, "First letters", "a new passage starts with hints")
+        chooseHints("No hints")
+        XCTAssertEqual(hints.value as? String, "No hints")
+        revealRecall()
+        XCTAssertTrue(app.buttons["grade-Good"].waitForExistence(timeout: 3))
+        app.buttons["grade-Good"].tap()
+
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        row.tap()
+        XCTAssertTrue(hints.waitForExistence(timeout: 3))
+        XCTAssertEqual(hints.value as? String, "No hints", "it starts as it was last recalled")
+        verse("John 1:1").tap()
+        XCTAssertTrue(app.staticTexts["Tap for the next word"].waitForExistence(timeout: 3))
+        chooseHints("First letters")
+        revealRecall()
+        XCTAssertTrue(app.buttons["grade-Again"].waitForExistence(timeout: 3))
+        app.buttons["grade-Again"].tap()
+
+        XCTAssertTrue(row.waitForExistence(timeout: 3), "single-passage recall returns to Memory even on Again")
+        XCTAssertEqual(row.value as? String, "Suggested, Again, Effortful")
+        row.tap()
+        XCTAssertTrue(hints.waitForExistence(timeout: 3))
+        XCTAssertEqual(hints.value as? String, "First letters", "turned on midway, the recall counted as hinted")
+
+        verse("John 1:1").tap()
+        XCTAssertTrue(app.staticTexts["Tap for the next word"].waitForExistence(timeout: 3))
+        swipeAcrossReader(from: 0.96, to: 0.04)
+        XCTAssertTrue(app.staticTexts["Say it from memory, then tap or swipe to check"].waitForExistence(timeout: 3))
+        chooseHints("No hints")
+        revealRecall()
+        XCTAssertTrue(app.buttons["grade-Good"].waitForExistence(timeout: 3))
+        app.buttons["grade-Good"].tap()
+
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        let state = row.value as? String ?? ""
+        XCTAssertTrue(state.hasSuffix("Effortful"), "a word shown with first letters, then hidden, still counts")
+        row.tap()
+        XCTAssertTrue(hints.waitForExistence(timeout: 3))
+        XCTAssertEqual(hints.value as? String, "First letters", "hidden again before turning them off, still hinted")
+        app.buttons["end-recall"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+    }
+
+    private func chooseHints(_ choice: String) {
+        app.buttons["recall-hints"].tap()
+        let item = app.buttons[choice]
+        XCTAssertTrue(item.waitForExistence(timeout: 3))
+        item.tap()
     }
 
     private func openMemory() {
@@ -296,9 +370,9 @@ final class BibleUITests: XCTestCase {
     private func startRecall() {
         memorise("John 1:1")
         openMemory()
-        let recall = app.buttons["recall"]
-        XCTAssertTrue(recall.waitForExistence(timeout: 3))
-        recall.tap()
+        let practise = app.buttons["practise"]
+        XCTAssertTrue(practise.waitForExistence(timeout: 3))
+        practise.tap()
         XCTAssertTrue(app.buttons["end-recall"].waitForExistence(timeout: 3))
     }
 

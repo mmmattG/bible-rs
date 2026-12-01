@@ -13,7 +13,6 @@ struct ReaderContainer: UIViewRepresentable {
     let onlineVersion: UInt64
     let jump: JumpRequest?
     let recall: RecallRun?
-    let recallLetters: Bool
     let onBooksPan: (UIGestureRecognizer.State, CGFloat, CGFloat) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(store: store) }
@@ -61,7 +60,7 @@ struct ReaderContainer: UIViewRepresentable {
             c.jump = jump.id
             view.jump(to: jump.chapter, verse: jump.verse, animated: jump.animated, flash: jump.flash)
         }
-        view.setRecall(recall?.passage, id: recall?.id, letters: recallLetters, whole: recall?.whole ?? true)
+        view.setRecall(recall?.passage, id: recall?.id, letters: recall?.hints ?? true, whole: recall?.whole ?? true)
     }
 
     @MainActor

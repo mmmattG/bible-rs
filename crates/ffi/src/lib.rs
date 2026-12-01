@@ -324,8 +324,21 @@ pub struct MemorisedPassage {
     pub reference: String,
     /// The translation it is learnt in.
     pub translation: String,
-    /// The estimated chance, from 0 to 1, of recalling it now. `None` until its first recall.
-    pub recall_chance: Option<f64>,
+    /// Unix seconds when this version was added: with its range and translation, it tells it
+    /// from a replacement at the same first verse.
+    pub created: i64,
+    /// Tells this instance from a replacement with the same range, translation and start (added
+    /// again in the same second, say). Lasts only while the app runs.
+    pub version: u64,
+    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back.
+    pub suggested: bool,
+    /// Last graded Again.
+    pub relearning: bool,
+    /// How well it is known, from 0 to 1 (a year's stability). `None` until its first recall.
+    pub mastery: Option<f64>,
+    pub fluency: MemoryFluency,
+    /// Whether its next recall starts with first letters as hints.
+    pub default_hints: bool,
 }
 
 impl MemorisedPassage {
@@ -336,7 +349,35 @@ impl MemorisedPassage {
             chapter_index: m.first.chapter_idx().0,
             reference: m.reference(),
             translation: m.translation.clone(),
-            recall_chance: m.schedule.recall_chance(now),
+            created: m.created,
+            version: m.version,
+            suggested: m.is_suggested(now),
+            relearning: m.is_relearning(),
+            mastery: m.progress.mastery(),
+            fluency: m.progress.fluency.into(),
+            default_hints: m.progress.hints,
+        }
+    }
+}
+
+/// How easily a passage comes back, from its recent grades and whether they had hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MemoryFluency {
+    /// Never recalled.
+    New,
+    Effortful,
+    Clean,
+    Fluent,
+}
+
+impl From<bible_core::memory::Fluency> for MemoryFluency {
+    fn from(f: bible_core::memory::Fluency) -> Self {
+        use bible_core::memory::Fluency;
+        match f {
+            Fluency::New => MemoryFluency::New,
+            Fluency::Effortful => MemoryFluency::Effortful,
+            Fluency::Clean => MemoryFluency::Clean,
+            Fluency::Fluent => MemoryFluency::Fluent,
         }
     }
 }
@@ -344,8 +385,9 @@ impl MemorisedPassage {
 /// How a list of memorised passages is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MemoryOrder {
-    /// The least likely to be recalled first, led by those never recalled.
-    Fading,
+    /// Suggested first: relearning, then what a recall now would strengthen most, then never
+    /// recalled. Then the rest, those most worth practising early first.
+    Priority,
     /// As the Bible has them.
     Bible,
 }
@@ -353,7 +395,7 @@ pub enum MemoryOrder {
 impl From<MemoryOrder> for bible_core::memory::MemoryOrder {
     fn from(order: MemoryOrder) -> Self {
         match order {
-            MemoryOrder::Fading => bible_core::memory::MemoryOrder::Fading,
+            MemoryOrder::Priority => bible_core::memory::MemoryOrder::Priority,
             MemoryOrder::Bible => bible_core::memory::MemoryOrder::Bible,
         }
     }
@@ -1057,9 +1099,31 @@ impl Bible {
         }
     }
 
-    /// Records a recall of the passage that starts at `first`, scheduling it again.
-    pub fn review(&self, first: VerseRef, grade: RecallGrade) -> Result<(), BibleError> {
-        Ok(self.study().review(first.core()?, grade.into(), study::now())?)
+    /// Records a recall of the passage that starts at `first`, with first letters as hints or
+    /// not, scheduling it again.
+    pub fn review(&self, first: VerseRef, grade: RecallGrade, hints: bool) -> Result<(), BibleError> {
+        Ok(self.study().review(first.core()?, grade.into(), hints, study::now())?)
+    }
+
+    /// Records a recall of `passage` as [`review`](Self::review) does, but only while it is still
+    /// the version being memorised: one replaced or forgotten since the recall started (by a
+    /// sync, say) isn't graded. Whether the recall was recorded.
+    pub fn review_passage(
+        &self,
+        passage: MemorisedPassage,
+        grade: RecallGrade,
+        hints: bool,
+    ) -> Result<bool, BibleError> {
+        let (first, last) = (passage.first.core()?, passage.last.core()?);
+        let mut study = self.study();
+        let current = study.memorised_at(first).is_some_and(|m| {
+            m.is_version(first, last, &passage.translation, passage.created, passage.version)
+        });
+        if !current {
+            return Ok(false);
+        }
+        study.review(first, grade.into(), hints, study::now())?;
+        Ok(true)
     }
 
     pub fn setting(&self, key: String) -> Option<String> {

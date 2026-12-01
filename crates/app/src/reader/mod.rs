@@ -83,8 +83,6 @@ pub struct Env<'a> {
     /// The reader's width is changing frame by frame (the sidebar sliding): typeset only what is
     /// on screen, not the neighbouring chapters, which would be laid out again next frame.
     pub resizing: bool,
-    /// A recall hints at hidden words with their first letters.
-    pub recall_letters: bool,
     pub reduce_motion: bool,
 }
 
@@ -704,7 +702,7 @@ impl Reader {
                         && ch == recall.passage.first.chapter_idx()
                         && block.verses.iter().any(|(_, _, n)| recall.contains(*n));
                     if passage {
-                        recall.paint_block(&painter, block, bo.to_pos2(), p, self.em, env.recall_letters);
+                        recall.paint_block(&painter, block, bo.to_pos2(), p, self.em);
                     } else {
                         recall::paint_dimmed(&painter, bo.to_pos2(), &block.galley, p.ink);
                     }
@@ -1044,7 +1042,7 @@ impl Reader {
             recall.step(recall::Step::NextWord);
             ui.ctx().request_repaint();
         }
-        recall::bar(recall, ui, rect, env.theme.palette(), env.recall_letters, env.study, actions);
+        recall::bar(recall, ui, rect, env.theme.palette(), actions);
     }
 
     /// The place in the text at `pt`: in a block of verse text under it. While words are being
