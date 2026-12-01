@@ -19,7 +19,8 @@ struct RootView: View {
                 ReaderContainer(
                     store: store, theme: theme, style: typography(theme), translation: store.settings.translation,
                     readingLine: safeTop + 60, selection: store.selection, marksVersion: store.marksVersion,
-                    jump: store.jump, recall: store.recall, recallLetters: store.settings.recallLetters,
+                    onlineVersion: store.onlineVersion, jump: store.jump, recall: store.recall,
+                    recallLetters: store.settings.recallLetters,
                     onBooksPan: { state, translation, velocity in
                         switch state {
                         case .began, .changed:
@@ -70,6 +71,9 @@ struct RootView: View {
                     } else if store.selection != nil {
                         SelectionBar(theme: theme)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if store.chapterStatus != .ready && store.chapterStatus != .missing {
+                        OnlineStatusBar(status: store.chapterStatus, theme: theme)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
                 .padding(.horizontal, 12)
@@ -84,6 +88,7 @@ struct RootView: View {
         .animation(.smooth(duration: 0.28), value: store.selection != nil)
         .animation(.smooth(duration: 0.28), value: store.toast)
         .animation(.smooth(duration: 0.28), value: store.recall?.status.done)
+        .animation(.smooth(duration: 0.28), value: store.chapterStatus)
         .statusBarHidden(store.barsHidden)
         .preferredColorScheme(preferredScheme)
         .tint(Color(theme.accent))
@@ -221,5 +226,62 @@ struct TopBar: View {
         .accessibilityLabel(label)
         .accessibilityIdentifier(id)
         .accessibilityShowsLargeContentViewer { Label(label, systemImage: symbol) }
+    }
+}
+
+/// Compact loading, offline, or key-error bar shown when an online chapter isn't ready yet.
+private struct OnlineStatusBar: View {
+    @Environment(Store.self) private var store
+    let status: ChapterStatus
+    let theme: Theme
+
+    var body: some View {
+        HStack(spacing: 12) {
+            switch status {
+            case .pending:
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading \(store.translation?.abbrev ?? "chapter")…")
+                    .font(.subheadline.weight(.medium))
+            case .failed(let message):
+                Button {
+                    store.retryCurrentChapter()
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .accessibilityIdentifier("online-retry")
+
+                Divider()
+                    .frame(height: 16)
+
+                if message.contains("rejected") {
+                    Button("Settings") { store.sheet = .settings }
+                        .font(.subheadline.weight(.medium))
+                        .accessibilityIdentifier("online-settings")
+                } else if let fallback = store.localFallbackTranslation {
+                    Button("Read \(fallback.abbrev)") { store.switchToLocalTranslation() }
+                        .font(.subheadline.weight(.medium))
+                        .accessibilityIdentifier("online-fallback")
+                }
+            case .noKey:
+                Button("Add ESV Key") { store.sheet = .settings }
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("online-settings")
+                if let fallback = store.localFallbackTranslation {
+                    Divider()
+                        .frame(height: 16)
+                    Button("Read \(fallback.abbrev)") { store.switchToLocalTranslation() }
+                        .font(.subheadline.weight(.medium))
+                        .accessibilityIdentifier("online-fallback")
+                }
+            case .ready, .missing:
+                EmptyView()
+            }
+        }
+        .foregroundStyle(Color(theme.ink))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glass(in: Capsule(), theme: theme, interactive: status != .pending)
     }
 }

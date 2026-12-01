@@ -302,6 +302,10 @@ impl OnlineTranslation {
         self.shared.lock().unwrap().failed.remove(&c);
     }
 
+    pub fn clear_failures(&self) {
+        self.shared.lock().unwrap().failed.clear();
+    }
+
     /// Records a failed fetch as the worker would (demo captures of the offline state).
     pub fn mark_failed(&self, c: ChapterIdx, message: &str) {
         self.shared.lock().unwrap().failed.insert(c, (message.to_string(), Instant::now()));

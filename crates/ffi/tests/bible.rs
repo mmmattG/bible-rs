@@ -445,3 +445,52 @@ fn saving_a_note_over_a_changed_base_keeps_a_conflict_copy() {
     assert_eq!(bible.note(JOHN_3_16).unwrap().as_deref(), Some("typed here"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn esv_key_configures_in_memory_without_persisting_secrets() {
+    let (bible, dir) = open("esv-key");
+    assert!(!bible.has_esv_api_key());
+    assert!(!bible.translations().iter().any(|t| t.id == "esv"));
+    assert_eq!(esv_sign_up_url(), "https://api.esv.org/account/create-application/");
+
+    let v0 = bible.online_version();
+    bible.set_esv_api_key("  test-token-123  ".into()).unwrap();
+    assert!(bible.has_esv_api_key());
+    assert!(bible.online_version() > v0);
+    let esv = bible.translations().into_iter().find(|t| t.id == "esv").expect("ESV added");
+    assert_eq!(esv.abbrev, "ESV");
+    assert_eq!(esv.origin, TranslationOrigin::Online);
+    assert!(esv.copyright.contains("Crossway"));
+
+    // Neither a plaintext secrets file nor online.json is written on disk.
+    assert!(!dir.join("secrets.json").exists());
+    assert!(!dir.join("online.json").exists());
+
+    // Updating the key keeps a single ESV entry.
+    let v1 = bible.online_version();
+    bible.set_esv_api_key("test-token-456".into()).unwrap();
+    assert_eq!(bible.translations().iter().filter(|t| t.id == "esv").count(), 1);
+    assert!(bible.online_version() > v1);
+
+    // Reopening without supplying a key from the host keychain does not expose ESV.
+    let reopened = Bible::new(dir.to_string_lossy().into()).unwrap();
+    assert!(!reopened.has_esv_api_key());
+    assert!(!reopened.translations().iter().any(|t| t.id == "esv"));
+    drop(reopened);
+
+    // Clearing removes ESV and clears the in-memory key.
+    let v2 = bible.online_version();
+    bible.clear_esv_api_key().unwrap();
+    assert!(!bible.has_esv_api_key());
+    assert!(!bible.translations().iter().any(|t| t.id == "esv"));
+    assert!(bible.online_version() > v2);
+
+    // Setting whitespace-only clears too.
+    bible.set_esv_api_key("test-token-789".into()).unwrap();
+    assert!(bible.has_esv_api_key());
+    bible.set_esv_api_key("   ".into()).unwrap();
+    assert!(!bible.has_esv_api_key());
+    assert!(!bible.translations().iter().any(|t| t.id == "esv"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

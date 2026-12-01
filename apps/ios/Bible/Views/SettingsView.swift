@@ -6,6 +6,8 @@ struct SettingsView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var choosingFolder = false
+    @State private var esvKeyDraft = ""
+    @FocusState private var esvFieldFocused: Bool
     let theme: Theme
 
     var body: some View {
@@ -55,6 +57,59 @@ struct SettingsView: View {
                     Toggle("One verse per line", isOn: $store.settings.versePerLine)
                     Toggle("Section headings", isOn: $store.settings.headings)
                     Toggle("Search whole words only", isOn: $store.settings.wholeWords)
+                }
+
+                Section {
+                    LabeledContent("ESV API") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(store.hasESVKey ? Color.green : Color.secondary.opacity(0.4))
+                                .frame(width: 8, height: 8)
+                            Text(store.hasESVKey ? "Connected" : "Not configured")
+                                .foregroundStyle(store.hasESVKey ? .primary : .secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("esv-status")
+
+                    SecureField(
+                        store.hasESVKey ? "Paste a new key to replace" : "Paste your ESV API key",
+                        text: $esvKeyDraft
+                    )
+                    .textContentType(.password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .focused($esvFieldFocused)
+                    .onSubmit(saveESVKey)
+                    .accessibilityIdentifier("esv-api-key-field")
+
+                    if !esvKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(store.hasESVKey ? "Update ESV Key" : "Save ESV Key", action: saveESVKey)
+                            .accessibilityIdentifier("esv-save-key")
+                    }
+
+                    if store.hasESVKey {
+                        Button("Clear ESV Key", role: .destructive) {
+                            esvFieldFocused = false
+                            esvKeyDraft = ""
+                            store.clearESVAPIKey()
+                        }
+                        .accessibilityIdentifier("esv-clear-key")
+                    }
+
+                    if let url = URL(string: esvSignUpUrl()) {
+                        Link(destination: url) {
+                            Label("Get a Free ESV API Key", systemImage: "arrow.up.right.square")
+                        }
+                        .accessibilityIdentifier("esv-get-key")
+                    }
+                } header: {
+                    Text("ESV (Crossway)")
+                } footer: {
+                    Text(
+                        "Stored only in this device’s Keychain. Chapters are fetched from api.esv.org with your own free key."
+                    )
                 }
 
                 Section {
@@ -130,6 +185,15 @@ struct SettingsView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+    }
+
+    private func saveESVKey() {
+        let trimmed = esvKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if store.setESVAPIKey(trimmed) {
+            esvKeyDraft = ""
+            esvFieldFocused = false
+        }
     }
 
     static var version: String {

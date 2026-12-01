@@ -10,6 +10,7 @@ struct ReaderContainer: UIViewRepresentable {
     let readingLine: CGFloat
     let selection: VerseSelection?
     let marksVersion: Int
+    let onlineVersion: UInt64
     let jump: JumpRequest?
     let recall: RecallRun?
     let recallLetters: Bool
@@ -36,15 +37,25 @@ struct ReaderContainer: UIViewRepresentable {
         let bible = store.bible
         let translation = translation
         let options = style.options
+        let info = store.translation
+        let isOnline = info?.origin == .online
+        let notice = isOnline ? info?.copyright : nil
         view.source = ChapterSource(
             content: { bible.chapter(translation: translation, index: UInt16($0), options: options) },
-            marks: { bible.marks(translation: translation, chapter: UInt16($0)) })
+            marks: { bible.marks(translation: translation, chapter: UInt16($0)) },
+            isOnline: isOnline,
+            notice: notice,
+            onlineVersion: { bible.onlineVersion() })
         view.readingLine = readingLine
         view.configure(style: style, theme: theme, key: translation)
         view.selection = selection
         if c.marksVersion != marksVersion {
             c.marksVersion = marksVersion
             view.reloadMarks()
+        }
+        if c.onlineVersion != onlineVersion {
+            c.onlineVersion = onlineVersion
+            view.refreshOnlineChapters()
         }
         if let jump, jump.id != c.jump {
             c.jump = jump.id
@@ -57,6 +68,7 @@ struct ReaderContainer: UIViewRepresentable {
     final class Coordinator: ReaderViewDelegate {
         let store: Store
         var marksVersion = 0
+        var onlineVersion: UInt64 = 0
         var jump: UUID?
         var onBooksPan: ((UIGestureRecognizer.State, CGFloat, CGFloat) -> Void)?
 
@@ -93,6 +105,18 @@ struct ReaderContainer: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.store.recall?.id == run else { return }
                 self.store.recallChanged(status)
+            }
+        }
+
+        func reader(_ reader: ReaderView, needsOnlineUpdateSince version: UInt64) {
+            DispatchQueue.main.async { [weak self] in
+                self?.store.waitForOnlineChapters(since: version)
+            }
+        }
+
+        func reader(_ reader: ReaderView, didChangeChapterStatus status: ChapterStatus) {
+            DispatchQueue.main.async { [weak self] in
+                self?.store.updateChapterStatus(status)
             }
         }
     }

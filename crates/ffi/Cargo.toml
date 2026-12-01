@@ -16,8 +16,8 @@ name = "bible_ffi"
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-# Without "tls": the phone apps don't offer online translations yet (see bible-core's features).
-bible-core = { workspace = true, default-features = false, features = ["bundled", "native"] }
+# With "tls": HTTPS (rustls) for online translations such as the ESV API with the user's own key.
+bible-core = { workspace = true, default-features = false, features = ["bundled", "native", "tls"] }
 anyhow.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

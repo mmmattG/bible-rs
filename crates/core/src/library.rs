@@ -264,8 +264,11 @@ impl Library {
             }
             EntryKind::Online(_) => {
                 let mut cfgs = self.online_configs();
+                let before = cfgs.len();
                 cfgs.retain(|c| c.id != id);
-                self.save_online_configs(&cfgs)?;
+                if cfgs.len() != before {
+                    self.save_online_configs(&cfgs)?;
+                }
                 if let Some(cache) = &self.cache {
                     let _ = cache.clear(id);
                 }
@@ -309,6 +312,33 @@ impl Library {
         let id = cfg.id.clone();
         self.attach_online(cfg);
         Ok(id)
+    }
+
+    /// Adds an online translation for this session without writing `online.json` (still uses the
+    /// on-disk chapter cache). Used on platforms where the host app manages online translation
+    /// keys in its own keychain and registers the translation at startup.
+    pub fn add_online_in_memory(&mut self, mut cfg: OnlineConfig) -> Result<String> {
+        if self.entries.iter().any(|e| e.online().is_some_and(|o| o.config.provider == cfg.provider)) {
+            bail!("{} is already added", cfg.name);
+        }
+        let base = cfg.id.clone();
+        let mut n = 2;
+        while self.contains(&cfg.id) {
+            cfg.id = format!("{base}-{n}");
+            n += 1;
+        }
+        let id = cfg.id.clone();
+        self.attach_online(cfg);
+        Ok(id)
+    }
+
+    /// Clears a cached fetch failure for an online chapter so the next [`Self::chapter`] call
+    /// tries again immediately.
+    pub fn retry_chapter(&self, id: &str, c: ChapterIdx) {
+        if let Some(o) = self.get(id).and_then(|e| e.online()) {
+            o.retry(c);
+            (self.notify)();
+        }
     }
 
     fn ensure_cache(&mut self) {
@@ -377,13 +407,32 @@ impl Library {
         map.entry(name).or_insert_with(|| self.secrets.get(name)).clone()
     }
 
+    /// Whether a non-empty API key is currently set in memory (never reads [`SecretStore`]).
+    pub fn has_api_key_in_memory(&self, name: &'static str) -> bool {
+        self.keys.values.lock().unwrap().get(name).and_then(|v| v.as_deref()).is_some_and(|k| !k.is_empty())
+    }
+
     /// Stores (or with an empty value, removes) an API key in the keychain.
     pub fn set_api_key(&self, name: &'static str, value: &str) -> Result<()> {
         self.secrets.put(name, value)?;
+        self.set_api_key_in_memory(name, value);
+        Ok(())
+    }
+
+    /// Sets (or with an empty value, clears) an API key in memory only, without writing to
+    /// [`SecretStore`]. Used on platforms where the host app manages secure key storage itself
+    /// (such as iOS Keychain) and supplies the key at runtime.
+    pub fn set_api_key_in_memory(&self, name: &'static str, value: &str) {
         let v = value.trim();
         self.keys.values.lock().unwrap().insert(name, (!v.is_empty()).then(|| v.to_string()));
+        for e in &self.entries {
+            if let Some(o) = e.online()
+                && o.config.provider.secret_name() == name
+            {
+                o.clear_failures();
+            }
+        }
         (self.notify)();
-        Ok(())
     }
 
     pub fn cached_verses(&self, id: &str) -> usize {

@@ -120,6 +120,12 @@ final class Store {
     var selection: VerseSelection?
     /// Bumped whenever highlights, notes or bookmarks change.
     private(set) var marksVersion = 0
+    /// Whether the user has configured an ESV API key (stored in Keychain, never bundled).
+    private(set) var hasESVKey = false
+    /// Advances when an online chapter finishes fetching/failing or online settings change.
+    private(set) var onlineVersion: UInt64 = 0
+    /// Status of the chapter currently at the reading line (for loading/offline/error controls).
+    private(set) var chapterStatus: ChapterStatus = .ready
     var sheet: Sheet?
     var booksOpen = false
     var barsHidden = false
@@ -128,6 +134,7 @@ final class Store {
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var onlineWaitTask: Task<Void, Never>?
 
     /// Study Library (beta) status shown in Settings.
     private(set) var studyLibraryLabel = "Off"
@@ -150,6 +157,12 @@ final class Store {
 
     init() {
         let bible = Self.openBible()
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        if !isUITest, let esvKey = Keychain.load(account: Keychain.esvAPIKeyAccount) {
+            try? bible.setEsvApiKey(key: esvKey)
+        } else {
+            try? bible.clearEsvApiKey()
+        }
         let bookList = books()
         let translations = bible.translations()
         var settings = ReaderSettings()
@@ -167,13 +180,15 @@ final class Store {
         self.bookList = bookList
         sections = bibleSections()
         self.translations = translations
+        self.hasESVKey = bible.hasEsvApiKey()
+        self.onlineVersion = bible.onlineVersion()
         self.settings = settings
         self.position = position
         jump = JumpRequest(chapter: position.chapter, verse: position.verse)
         if ProcessInfo.processInfo.arguments.contains("--open-settings") {
             sheet = .settings
         }
-        if ProcessInfo.processInfo.arguments.contains("--uitest") {
+        if isUITest {
             StudyLibrary.chosen = Self.uiTestStudyLibraryFolder()
         }
         studyLibraryFolder = StudyLibrary.chosen?.name
@@ -240,9 +255,110 @@ final class Store {
 
     private func translationChanged() {
         selection = nil
+        onlineWaitTask?.cancel()
+        onlineWaitTask = nil
+        chapterStatus = .ready
         // Another translation's words: the recall starts the passage over.
         if let run = recall { recall = self.run(run.queue, index: run.index) }
         warm()
+    }
+
+    // MARK: Online translations (ESV)
+
+    /// A local (offline-capable) translation to fall back to when offline or clearing ESV.
+    var localFallbackTranslation: TranslationInfo? {
+        translations.first { $0.id == "kjv" && $0.origin != .online }
+            ?? translations.first { $0.origin != .online }
+    }
+
+    /// Saves the user's ESV API key to iOS Keychain and enables ESV in memory.
+    @discardableResult
+    func setESVAPIKey(_ rawKey: String) -> Bool {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            clearESVAPIKey()
+            return true
+        }
+        let wasConfigured = hasESVKey
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        do {
+            if !isUITest {
+                try Keychain.save(trimmed, account: Keychain.esvAPIKeyAccount)
+            }
+            try bible.setEsvApiKey(key: trimmed)
+        } catch {
+            show("Couldn’t save ESV key: \(error.localizedDescription)")
+            return false
+        }
+        translations = bible.translations()
+        hasESVKey = bible.hasEsvApiKey()
+        onlineVersion = bible.onlineVersion()
+        show(wasConfigured ? "ESV key updated" : "ESV added to translations")
+        return true
+    }
+
+    /// Deletes the ESV API key from Keychain, removes ESV from the picker, and clears cached text.
+    func clearESVAPIKey() {
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        if !isUITest {
+            do {
+                try Keychain.delete(account: Keychain.esvAPIKeyAccount)
+            } catch {
+                show("Couldn’t clear ESV key: \(error.localizedDescription)")
+                return
+            }
+        }
+        onlineWaitTask?.cancel()
+        onlineWaitTask = nil
+        try? bible.clearEsvApiKey()
+        translations = bible.translations()
+        hasESVKey = bible.hasEsvApiKey()
+        if !translations.contains(where: { $0.id == settings.translation }) {
+            settings.translation = localFallbackTranslation?.id ?? translations.first?.id ?? "kjv"
+        }
+        onlineVersion = bible.onlineVersion()
+        show("ESV key removed")
+    }
+
+    /// Waits off the main thread for an in-flight online chapter fetch to complete or fail.
+    func waitForOnlineChapters(since version: UInt64) {
+        let current = bible.onlineVersion()
+        if current != version {
+            if current != onlineVersion { onlineVersion = current }
+            return
+        }
+        guard onlineWaitTask == nil else { return }
+        let bible = bible
+        onlineWaitTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var next = version
+            for _ in 0..<15 {
+                guard !Task.isCancelled else { break }
+                next = bible.waitOnlineUpdate(since: version, timeoutMs: 2_000)
+                if next != version { break }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.onlineWaitTask = nil
+                if next != self.onlineVersion {
+                    self.onlineVersion = next
+                }
+            }
+        }
+    }
+
+    func updateChapterStatus(_ status: ChapterStatus) {
+        guard chapterStatus != status else { return }
+        chapterStatus = status
+    }
+
+    func retryCurrentChapter() {
+        bible.retryChapter(translation: settings.translation, index: UInt16(position.chapter))
+        onlineVersion = bible.onlineVersion()
+    }
+
+    func switchToLocalTranslation() {
+        guard let fallback = localFallbackTranslation else { return }
+        settings.translation = fallback.id
     }
 
     // MARK: Books and chapters
@@ -351,7 +467,12 @@ final class Store {
     }
 
     func copySelection() {
-        UIPasteboard.general.string = selectionText
+        let text = selectionText
+        guard !text.isEmpty else {
+            show("Chapter isn’t loaded yet")
+            return
+        }
+        UIPasteboard.general.string = text
         show("Copied \(selectionLabel)")
         selection = nil
     }

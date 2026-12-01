@@ -66,13 +66,13 @@ final class ChapterLayout {
     var isPsalm: Bool { content.book == 18 }
     var verseCount: Int { verseTops.last?.verse ?? 0 }
 
-    init(content: ChapterContent, typography t: Typography) {
+    init(content: ChapterContent, typography t: Typography, notice: String? = nil) {
         index = Int(content.index)
         self.content = content
         typography = t
         bodyFont = Fonts.literata(t.size)
         var set = Typesetter(t)
-        set.chapter(content)
+        set.chapter(content, notice: notice)
         let storage = NSTextStorage(attributedString: set.out)
         words = set.words
         spoken = set.spoken
@@ -475,7 +475,7 @@ private struct Typesetter {
         lineFont = Fonts.literata(t.size)
     }
 
-    mutating func chapter(_ c: ChapterContent) {
+    mutating func chapter(_ c: ChapterContent, notice: String? = nil) {
         let s = t.s
         var firstSpace: CGFloat = 0
         if c.book == 18 {
@@ -499,18 +499,38 @@ private struct Typesetter {
             let message =
                 switch c.status {
                 case .missing: "This chapter isn’t in this translation."
-                case .failed(let message): message
-                default: "This chapter isn’t available."
+                case .pending: "Loading…"
+                case .noKey: "Add your ESV API key in Settings to read this translation."
+                case .failed(let message): Self.errorMessage(message)
+                case .ready: ""
                 }
             line(
                 message, font: Fonts.literata(s(17).rounded(), italic: true), lh: s(24), before: firstSpace + s(16),
-                color: theme.ink3, align: .center)
+                color: theme.ink3, align: .center, heading: false)
             return
         }
 
         for (i, block) in c.blocks.enumerated() {
             self.block(block, before: CGFloat(block.spaceBefore) * t.scale + (i == 0 ? firstSpace : 0))
         }
+        if let notice, !notice.isEmpty {
+            line(
+                notice, font: Fonts.inter(s(11).rounded()), lh: s(16), before: s(28),
+                color: theme.ink3, align: .natural, heading: false)
+        }
+    }
+
+    private static func errorMessage(_ raw: String) -> String {
+        if raw.contains("network error") {
+            return "Couldn’t reach api.esv.org. Check your connection and try again."
+        }
+        if raw.contains("rejected") {
+            return "Your ESV API key was rejected. Check or update it in Settings."
+        }
+        if raw.contains("rate limit") {
+            return "ESV API rate limit reached. Wait a moment and try again."
+        }
+        return raw
     }
 
     // MARK: Blocks
@@ -622,7 +642,7 @@ private struct Typesetter {
 
     private mutating func line(
         _ text: String, font: UIFont, lh: CGFloat, before: CGFloat, color: UIColor, align: NSTextAlignment,
-        kern: CGFloat = 0
+        kern: CGFloat = 0, heading: Bool = true
     ) {
         let p = NSMutableParagraphStyle()
         p.minimumLineHeight = lh.rounded()
@@ -632,7 +652,9 @@ private struct Typesetter {
         paragraph(p, font: font)
         let start = out.length
         add(text, [.font: font, .foregroundColor: color, .kern: kern])
-        headings.append((NSRange(location: start, length: out.length - start), text))
+        if heading {
+            headings.append((NSRange(location: start, length: out.length - start), text))
+        }
     }
 
     // MARK: Runs

@@ -8,13 +8,14 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use bible_core::books::{BIBLE_SECTIONS, BOOKS, CHAPTER_COUNT, FIRST_NT_BOOK, Testament};
 use bible_core::folder::{FolderLibrary, SyncStatus};
 use bible_core::library::{Chapter, Library};
 use bible_core::model::{Origin, Translation};
+use bible_core::online::{OnlineConfig, ProviderKind, esv};
 use bible_core::search::{Query, Scope};
 use bible_core::study::{self, StudyStore};
 use bible_core::{BookId, ChapterIdx};
@@ -453,6 +454,7 @@ pub struct StudyLibrarySync {
 pub struct Bible {
     library: RwLock<Library>,
     study: Mutex<StudyStore>,
+    online_updates: Arc<(Mutex<u64>, Condvar)>,
 }
 
 #[uniffi::export]
@@ -463,8 +465,89 @@ impl Bible {
     pub fn new(data_dir: String) -> Result<Arc<Self>, BibleError> {
         let dir = PathBuf::from(data_dir);
         let study = StudyStore::open(&dir.join("study.sqlite"))?;
-        let library = Library::open(&dir, Arc::new(|| {}));
-        Ok(Arc::new(Bible { library: RwLock::new(library), study: Mutex::new(study) }))
+        let online_updates = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let notify_state = online_updates.clone();
+        let notify = Arc::new(move || {
+            let (lock, cvar) = &*notify_state;
+            let mut version = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *version = version.wrapping_add(1);
+            cvar.notify_all();
+        });
+        let library = Library::open(&dir, notify);
+        // Never fall back to plaintext secrets files on disk; mobile apps pass keys from their
+        // own secure keychain at runtime.
+        library.set_api_key_in_memory(ProviderKind::Esv.secret_name(), "");
+        Ok(Arc::new(Bible { library: RwLock::new(library), study: Mutex::new(study), online_updates }))
+    }
+
+    /// Configures the user's ESV API key in memory (never written to plaintext files on disk) and
+    /// makes the ESV translation available. An empty or whitespace-only key clears it instead.
+    pub fn set_esv_api_key(&self, key: String) -> Result<(), BibleError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return self.clear_esv_api_key();
+        }
+        let mut lib = self.library_mut();
+        let has_esv =
+            lib.entries().iter().any(|e| e.online().is_some_and(|o| o.config.provider == ProviderKind::Esv));
+        if !has_esv {
+            lib.add_online_in_memory(OnlineConfig {
+                id: "esv".into(),
+                abbrev: "ESV".into(),
+                name: "English Standard Version".into(),
+                provider: ProviderKind::Esv,
+                copyright: esv::COPYRIGHT.into(),
+            })?;
+        }
+        lib.set_api_key_in_memory(ProviderKind::Esv.secret_name(), trimmed);
+        Ok(())
+    }
+
+    /// Clears the in-memory ESV API key, removes the ESV translation, and clears its cached text.
+    pub fn clear_esv_api_key(&self) -> Result<(), BibleError> {
+        let mut lib = self.library_mut();
+        lib.set_api_key_in_memory(ProviderKind::Esv.secret_name(), "");
+        let ids: Vec<String> = lib
+            .entries()
+            .iter()
+            .filter(|e| e.online().is_some_and(|o| o.config.provider == ProviderKind::Esv))
+            .map(|e| e.meta.id.clone())
+            .collect();
+        for id in ids {
+            lib.remove(&id)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an ESV API key is currently configured in memory.
+    pub fn has_esv_api_key(&self) -> bool {
+        self.library().has_api_key_in_memory(ProviderKind::Esv.secret_name())
+    }
+
+    /// Clears a cached fetch failure for an online chapter so the next `chapter` call retries it.
+    pub fn retry_chapter(&self, translation: String, index: u16) {
+        let c = ChapterIdx(index.min(CHAPTER_COUNT as u16 - 1));
+        self.library().retry_chapter(&translation, c);
+    }
+
+    /// Monotonic counter incremented whenever an online chapter finishes fetching or fails, or
+    /// online translation configuration changes.
+    pub fn online_version(&self) -> u64 {
+        *self.online_updates.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Blocks (call off the main thread) until `online_version()` advances past `since` or
+    /// `timeout_ms` elapses, returning the current version.
+    pub fn wait_online_update(&self, since: u64, timeout_ms: u32) -> u64 {
+        let (lock, cvar) = &*self.online_updates;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != since {
+            return *guard;
+        }
+        let timeout = Duration::from_millis(u64::from(timeout_ms));
+        let (guard, _) =
+            cvar.wait_timeout_while(guard, timeout, |v| *v == since).unwrap_or_else(|e| e.into_inner());
+        *guard
     }
 
     pub fn translations(&self) -> Vec<TranslationInfo> {
@@ -565,10 +648,22 @@ impl Bible {
     /// Verses for the clipboard or a share sheet: `“text” — John 3:16 (KJV)`, or for several a
     /// reference line and numbered verses.
     pub fn copy_text(&self, translation: String, verses: Vec<VerseRef>) -> Result<String, BibleError> {
-        let t = self.local(&translation)?;
         let refs = verses.into_iter().map(VerseRef::core).collect::<Result<Vec<_>, _>>()?;
-        bible_core::copy::format_verses(&t, &refs)
-            .ok_or_else(|| fail("those verses aren't in this translation"))
+        let first = refs.first().ok_or_else(|| fail("no verses selected"))?;
+        let lib = self.library();
+        let t = match lib.chapter(&translation, first.chapter_idx()) {
+            Chapter::Ready(t) => t,
+            _ => lib.load(&translation)?,
+        };
+        let formatted = bible_core::copy::format_verses(&t, &refs)
+            .ok_or_else(|| fail("those verses aren't in this translation"))?;
+        if t.meta.abbrev.is_empty()
+            && let Some(e) = lib.get(&translation)
+            && !e.meta.abbrev.is_empty()
+        {
+            return Ok(formatted.replacen("()", &format!("({})", e.meta.abbrev), 1));
+        }
+        Ok(formatted)
     }
 
     /// Highlights, notes and bookmarks on the verses of a chapter (as numbered in `translation`).
@@ -781,6 +876,10 @@ impl Bible {
         self.library.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn library_mut(&self) -> RwLockWriteGuard<'_, Library> {
+        self.library.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn study(&self) -> MutexGuard<'_, StudyStore> {
         self.study.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -788,6 +887,12 @@ impl Bible {
     fn local(&self, id: &str) -> Result<Arc<Translation>, BibleError> {
         Ok(self.library().load(id)?)
     }
+}
+
+/// Where the reader creates a free ESV API application key.
+#[uniffi::export]
+pub fn esv_sign_up_url() -> String {
+    esv::SIGN_UP_URL.to_string()
 }
 
 /// The 66 books of the canonical grid.
@@ -861,4 +966,108 @@ fn utf16_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<TextRange> {
             Some(TextRange { start: start as u32, length: length as u32 })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    // Public-domain (KJV) wording in the ESV API JSON response format.
+    const MOCK_ESV_BODY: &str = r#"{"passages":["For God So Loved the World\n\n  [16] For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life.\n"]}"#;
+
+    fn mock_esv_server(fail_first: Arc<AtomicBool>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.trim().split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let (status, body) = if fail_first.swap(false, Ordering::SeqCst) || auth != "Token good-key" {
+                    (401, "{}".to_string())
+                } else {
+                    (200, MOCK_ESV_BODY.to_string())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn online_chapter_notifies_retries_and_copies() {
+        let dir = std::env::temp_dir().join(format!("bible-ffi-online-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bible = Bible::new(dir.to_string_lossy().into()).unwrap();
+        let fail_first = Arc::new(AtomicBool::new(true));
+        let base = mock_esv_server(fail_first);
+
+        bible.library_mut().add_online_with_source(
+            OnlineConfig {
+                id: "esv".into(),
+                abbrev: "ESV".into(),
+                name: "English Standard Version".into(),
+                provider: ProviderKind::Esv,
+                copyright: esv::COPYRIGHT.into(),
+            },
+            Arc::new(esv::Esv::with_base(&base)),
+        );
+        bible.library().set_api_key_in_memory(ProviderKind::Esv.secret_name(), "good-key");
+
+        let jn3 = parse_reference("jn 3".into()).unwrap().chapter_index;
+        let v0 = bible.online_version();
+        let first = bible.chapter("esv".into(), jn3, ContentOptions::default());
+        assert_eq!(first.status, ChapterStatus::Pending);
+
+        // First request fails with 401; wait_online_update wakes promptly.
+        let v1 = bible.wait_online_update(v0, 5_000);
+        assert_ne!(v1, v0);
+        let failed = bible.chapter("esv".into(), jn3, ContentOptions::default());
+        assert!(
+            matches!(failed.status, ChapterStatus::Failed { ref message } if message.contains("rejected"))
+        );
+
+        // Retrying clears the failure and fetches cleanly.
+        bible.retry_chapter("esv".into(), jn3);
+        let v2 = bible.online_version();
+        let pending = bible.chapter("esv".into(), jn3, ContentOptions::default());
+        assert_eq!(pending.status, ChapterStatus::Pending);
+        let v3 = bible.wait_online_update(v2, 5_000);
+        assert_ne!(v3, v2);
+        let ready = bible.chapter("esv".into(), jn3, ContentOptions::default());
+        assert_eq!(ready.status, ChapterStatus::Ready);
+
+        // Copy works on loaded online chapters with the (ESV) attribution.
+        let copied =
+            bible.copy_text("esv".into(), vec![VerseRef { book: 42, chapter: 3, verse: 16 }]).unwrap();
+        assert!(copied.contains("For God so loved the world"), "{copied}");
+        assert!(copied.ends_with("— John 3:16 (ESV)"), "{copied}");
+
+        // Never wrote secrets.json.
+        assert!(!dir.join("secrets.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

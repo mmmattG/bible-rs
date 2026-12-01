@@ -75,6 +75,7 @@ struct SearchView: View {
                 if !focused { dismiss() }
             }
             .onChange(of: scope) { search(debounce: false) }
+            .onChange(of: store.settings.translation) { search(debounce: false) }
             .navigationTitle("Search")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -88,7 +89,22 @@ struct SearchView: View {
     @ViewBuilder
     private var emptyState: some View {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
+        if store.translation?.origin == .online {
+            ContentUnavailableView {
+                Label("Search needs a local translation", systemImage: "magnifyingglass")
+            } description: {
+                Text(
+                    "Full-text search isn’t available for online translations like \(store.translation?.abbrev ?? "this one")."
+                )
+            } actions: {
+                if let fallback = store.localFallbackTranslation {
+                    Button("Switch to \(fallback.abbrev)") {
+                        store.switchToLocalTranslation()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        } else if trimmed.isEmpty {
             ContentUnavailableView {
                 Label("Search the \(store.translation?.abbrev ?? "Bible")", systemImage: "magnifyingglass")
             } description: {

@@ -13,6 +13,10 @@ protocol ReaderViewDelegate: AnyObject {
     func reader(_ reader: ReaderView, booksPan state: UIGestureRecognizer.State, translation: CGFloat, velocity: CGFloat)
     /// A passage being recalled was revealed further.
     func reader(_ reader: ReaderView, recallChanged status: RecallStatus)
+    /// An online chapter is still loading and the reader wants a refresh once the core updates.
+    func reader(_ reader: ReaderView, needsOnlineUpdateSince version: UInt64)
+    /// The status of the chapter at the reading line changed (loading, offline, error, ready).
+    func reader(_ reader: ReaderView, didChangeChapterStatus status: ChapterStatus)
 }
 
 /// Verses picked in one chapter.
@@ -26,6 +30,9 @@ struct VerseSelection: Equatable {
 struct ChapterSource: Sendable {
     let content: @Sendable (Int) -> ChapterContent
     let marks: @Sendable (Int) -> [VerseMarks]
+    let isOnline: Bool
+    let notice: String?
+    let onlineVersion: @Sendable () -> UInt64
 
     func marksByVerse(_ index: Int) -> [Int: VerseMarks] {
         Dictionary(marks(index).map { (Int($0.verse), $0) }, uniquingKeysWith: { a, _ in a })
@@ -34,7 +41,7 @@ struct ChapterSource: Sendable {
     static func typeset(_ source: ChapterSource?, _ index: Int, _ style: Typography) -> ChapterLayout {
         let content = source?.content(index) ?? ChapterContent(
             index: UInt16(index), book: 0, chapter: 1, status: .missing, bookName: "", bookTitle: "", blocks: [])
-        let layout = ChapterLayout(content: content, typography: style)
+        let layout = ChapterLayout(content: content, typography: style, notice: source?.notice)
         layout.marks = source?.marksByVerse(index) ?? [:]
         return layout
     }
@@ -81,7 +88,12 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
 
     private var placed: [Placed] = []
     private var pendingJump: (chapter: Int, verse: Int, animated: Bool, flash: Bool)?
+    /// A verse jump waiting on an online chapter that was still loading when requested.
+    private var pendingJumpTarget: (chapter: Int, verse: Int, flash: Bool)?
+    /// The core's online update version captured right before a `.pending` chapter was requested.
+    private var pendingOnlineSince: UInt64?
     private var reported: (chapter: Int, verse: Int)?
+    private var reportedStatus: ChapterStatus?
     private var lastOffset: CGFloat = 0
     private var travel: CGFloat = 0
     private var accessibilityCache: [UIAccessibilityElement]?
@@ -178,6 +190,60 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         redrawTiles()
     }
 
+    /// Re-reads any placed chapters whose online fetch was pending, failed, or waiting for a key.
+    func refreshOnlineChapters() {
+        guard let style = effectiveStyle, !placed.isEmpty else { return }
+        discardAhead()
+        var changed = false
+        var readingY = contentOffset.y + readingLine
+        for i in placed.indices {
+            let old = placed[i]
+            let status = old.layout.content.status
+            guard status != .ready && status != .missing else { continue }
+            let fresh = typeset(old.layout.index, style)
+            guard fresh.content.status != status || fresh.height != old.layout.height else { continue }
+            let dy = fresh.height - old.layout.height
+            let wasAboveReadingLine = old.maxY <= readingY
+            placed[i] = Placed(layout: fresh, y: old.y)
+            for j in (i + 1)..<placed.count {
+                placed[j].y += dy
+            }
+            if wasAboveReadingLine {
+                let offset = contentOffset.y + dy
+                lastOffset += dy
+                readingY += dy
+                for layer in flashLayers { layer.position.y += dy }
+                if dy > 0 {
+                    contentSize.height = placed.last?.maxY ?? 0
+                    contentOffset.y = offset
+                } else {
+                    contentOffset.y = offset
+                    contentSize.height = placed.last?.maxY ?? 0
+                }
+            } else {
+                contentSize.height = placed.last?.maxY ?? 0
+                if fresh.content.status == .ready, let target = pendingJumpTarget, target.chapter == fresh.index {
+                    pendingJumpTarget = nil
+                    contentOffset = CGPoint(x: 0, y: offset(for: placed[i], verse: target.verse))
+                    if target.flash { flash(chapter: fresh.index, verse: target.verse) }
+                }
+            }
+            changed = true
+        }
+        if changed {
+            for tile in tiles.values { recycle(tile) }
+            tiles.removeAll()
+            tileOrigin = 0
+            accessibilityCache = nil
+            UIAccessibility.post(notification: .layoutChanged, argument: nil)
+            fill(style)
+            bindRecall()
+            updateTiles()
+            report()
+        }
+        notifyIfPending()
+    }
+
     // MARK: Layout
 
     private var effectiveStyle: Typography? {
@@ -205,6 +271,7 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         updateTiles()
         report()
         typesetAhead(style)
+        notifyIfPending()
     }
 
     override func safeAreaInsetsDidChange() {
@@ -225,8 +292,13 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         reset(around: chapter, style: style)
         guard let p = placed.first else { return }
         contentOffset = CGPoint(x: 0, y: offset(for: p, verse: jump.verse))
+        if p.layout.content.status == .pending, jump.verse > 1 || jump.flash {
+            pendingJumpTarget = (chapter, jump.verse, jump.flash)
+        } else {
+            pendingJumpTarget = nil
+        }
         fill(style)
-        if jump.flash { flash(chapter: chapter, verse: jump.verse) }
+        if jump.flash, p.layout.content.status == .ready { flash(chapter: chapter, verse: jump.verse) }
     }
 
     /// The offset that puts a verse (or the chapter's head, for verse 1) at the reading line.
@@ -243,6 +315,11 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         guard let style = effectiveStyle, !placed.isEmpty, let anchor = readingPosition() else { return }
         reset(around: anchor.chapter, style: style)
         guard let p = placed.first else { return }
+        if p.layout.content.status == .pending, anchor.verse > 1 {
+            pendingJumpTarget = (anchor.chapter, anchor.verse, false)
+        } else {
+            pendingJumpTarget = nil
+        }
         let top = p.layout.top(of: anchor.verse) ?? 0
         // A shorter heading must not move a chapter-start anchor into the previous chapter.
         let local = max(0, top + anchor.lines * style.lineHeight)
@@ -251,25 +328,45 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         // Before the new tiles draw, or they'd show the passage from the old layout's recall.
         bindRecall()
         updateTiles()
+        report()
+        notifyIfPending()
     }
 
     private func reset(around chapter: Int, style: Typography) {
         for tile in tiles.values { recycle(tile) }
         tiles.removeAll()
+        pendingOnlineSince = nil
         placed = [Placed(layout: typeset(chapter, style), y: 0)]
         tileOrigin = 0
         contentSize = CGSize(width: bounds.width, height: placed[0].maxY)
         accessibilityCache = nil
         reported = nil
+        reportedStatus = nil
     }
 
     private func typeset(_ index: Int, _ style: Typography) -> ChapterLayout {
         if let layout = ahead.removeValue(forKey: index), layout.typography == style { return layout }
-        return ChapterSource.typeset(source, index, style)
+        let versionBefore = source?.onlineVersion() ?? 0
+        let layout = ChapterSource.typeset(source, index, style)
+        if layout.content.status == .pending {
+            pendingOnlineSince = pendingOnlineSince.map { min($0, versionBefore) } ?? versionBefore
+        }
+        return layout
+    }
+
+    private func notifyIfPending() {
+        guard placed.contains(where: { $0.layout.content.status == .pending }) else {
+            pendingOnlineSince = nil
+            return
+        }
+        let since = pendingOnlineSince ?? source?.onlineVersion() ?? 0
+        pendingOnlineSince = nil
+        readerDelegate?.reader(self, needsOnlineUpdateSince: since)
     }
 
     /// Queues the chapters just past each end of the window.
     private func typesetAhead(_ style: Typography) {
+        guard source?.isOnline != true else { return }
         guard let first = placed.first?.layout.index, let last = placed.last?.layout.index else { return }
         let wanted = [last + 1, first - 1].filter { (0..<Self.chapterCount).contains($0) }
         ahead = ahead.filter { wanted.contains($0.key) }
@@ -293,20 +390,29 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
         queued.removeAll()
     }
 
+    private func canExpandPast(_ layout: ChapterLayout) -> Bool {
+        switch layout.content.status {
+        case .ready, .missing: true
+        case .pending, .noKey, .failed: false
+        }
+    }
+
     /// Adds chapters within a screen and a half of the visible area and drops those beyond four.
     private func fill(_ style: Typography) {
         let height = max(bounds.height, 1)
-        let ahead = height * 1.5
+        let ahead = height * (source?.isOnline == true ? 0.5 : 1.5)
         let keep = height * 4
         var changed = false
 
-        while let last = placed.last, last.maxY < contentOffset.y + height + ahead,
+        while let last = placed.last, canExpandPast(last.layout), last.maxY < contentOffset.y + height + ahead,
             last.layout.index + 1 < Self.chapterCount
         {
             placed.append(Placed(layout: typeset(last.layout.index + 1, style), y: last.maxY))
             changed = true
         }
-        while let first = placed.first, first.y > contentOffset.y - ahead, first.layout.index > 0 {
+        while let first = placed.first, canExpandPast(first.layout), first.y > contentOffset.y - ahead,
+            first.layout.index > 0
+        {
             let layout = typeset(first.layout.index - 1, style)
             shift(by: layout.height)
             placed.insert(Placed(layout: layout, y: 0), at: 0)
@@ -469,6 +575,17 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
             reported = (position.chapter, position.verse)
             readerDelegate?.reader(self, didReach: position.chapter, verse: position.verse)
         }
+        if let p = placed.first(where: { $0.layout.index == position.chapter }) {
+            let status = p.layout.content.status
+            if reportedStatus != status {
+                reportedStatus = status
+                readerDelegate?.reader(self, didChangeChapterStatus: status)
+            }
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        pendingJumpTarget = nil
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -578,7 +695,8 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
             let p = placed.first(where: { $0.layout.index == chapter })
         else { return }
         if let request = recallRequest {
-            if !request.whole {
+            if p.layout.content.status == .pending { return }
+            if !request.whole || p.layout.content.status != .ready {
                 // Stay bound to this id so setRecall does not restart an unavailable passage.
                 let status = RecallStatus(unavailable: true)
                 if recallStatus != status {
@@ -589,6 +707,14 @@ final class ReaderView: UIScrollView, UIScrollViewDelegate {
             }
             recallRequest = nil
             recall = RecallSession(passage: request.passage, layout: p.layout, letters: request.letters)
+            if recall == nil {
+                let status = RecallStatus(unavailable: true)
+                if recallStatus != status {
+                    recallStatus = status
+                    readerDelegate?.reader(self, recallChanged: status)
+                }
+                return
+            }
             #if DEBUG
                 // Screenshots and checks without touch (see Store.recallDemo).
                 let args = ProcessInfo.processInfo.arguments

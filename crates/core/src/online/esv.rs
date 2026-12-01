@@ -82,7 +82,11 @@ impl Source for Esv {
 
 /// Parses an ESV plain-text passage (one chapter) into the common model.
 pub fn parse_text(c: ChapterIdx, text: &str) -> Translation {
-    let mut b = TranslationBuilder::new(TranslationMeta { id: "esv".into(), ..Default::default() });
+    let mut b = TranslationBuilder::new(TranslationMeta {
+        id: "esv".into(),
+        abbrev: "ESV".into(),
+        ..Default::default()
+    });
     b.begin_book(c.book());
     b.begin_chapter(c.chapter() as u32);
     let mut seen_verse = false;

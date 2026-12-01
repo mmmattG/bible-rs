@@ -17,8 +17,7 @@ native = ["import", "dep:rusqlite", "dep:ureq"]
 # The importers (USFM, OSIS, Zefania, SWORD; zips), which the web build takes without `native`
 # to convert files the reader picks in the browser.
 import = ["dep:zip", "dep:flate2"]
-# HTTPS (rustls) for the online translations. The phone apps leave it out while they have no
-# online translations, so their binaries carry no encryption code (App Store export rules).
+# HTTPS (rustls) for the online translations.
 tls = ["native", "ureq/rustls"]
 
 [dependencies]
