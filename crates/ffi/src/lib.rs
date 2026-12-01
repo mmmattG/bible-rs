@@ -15,7 +15,7 @@ use bible_core::books::{BIBLE_SECTIONS, BOOKS, CHAPTER_COUNT, FIRST_NT_BOOK, Tes
 use bible_core::folder::{FolderLibrary, SyncStatus};
 use bible_core::library::{Chapter, Library};
 use bible_core::model::{Origin, Translation};
-use bible_core::online::{OnlineConfig, ProviderKind, esv};
+use bible_core::online::{OnlineConfig, ProviderKind, apibible, esv, net, nlt, youversion};
 use bible_core::search::{Query, Scope};
 use bible_core::study::{self, StudyStore};
 use bible_core::{BookId, ChapterIdx};
@@ -93,6 +93,47 @@ pub enum TranslationOrigin {
     Online,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OnlineProvider {
+    Esv,
+    Nlt,
+    Net,
+    ApiBible,
+    YouVersion,
+}
+
+impl OnlineProvider {
+    fn secret_name(self) -> &'static str {
+        match self {
+            OnlineProvider::Esv => "esv-api-key",
+            OnlineProvider::Nlt => "nlt-api-key",
+            OnlineProvider::Net => "net-api-key",
+            OnlineProvider::ApiBible => "api-bible-key",
+            OnlineProvider::YouVersion => "youversion-api-key",
+        }
+    }
+
+    fn from_kind(kind: &ProviderKind) -> Self {
+        match kind {
+            ProviderKind::Esv => OnlineProvider::Esv,
+            ProviderKind::Nlt => OnlineProvider::Nlt,
+            ProviderKind::Net => OnlineProvider::Net,
+            ProviderKind::ApiBible { .. } => OnlineProvider::ApiBible,
+            ProviderKind::YouVersion { .. } => OnlineProvider::YouVersion,
+        }
+    }
+}
+
+/// A Bible available from a catalog provider (API.Bible or YouVersion Platform).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteBibleInfo {
+    pub id: String,
+    pub abbrev: String,
+    pub name: String,
+    pub language: String,
+    pub copyright: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TranslationInfo {
     pub id: String,
@@ -102,6 +143,10 @@ pub struct TranslationInfo {
     pub license: String,
     pub copyright: String,
     pub origin: TranslationOrigin,
+    /// Which online provider backs this translation, if any.
+    pub provider: Option<OnlineProvider>,
+    /// Provider-specific Bible ID (e.g. `"111"` for YouVersion NIV, `"78a9f6124f344018-01"` for API.Bible).
+    pub remote_id: Option<String>,
     /// The year of the edition a bundled text follows.
     pub year: Option<u16>,
     /// A line about a bundled text ("Red letters · modern English").
@@ -476,8 +521,23 @@ impl Bible {
         let library = Library::open(&dir, notify);
         // Never fall back to plaintext secrets files on disk; mobile apps pass keys from their
         // own secure keychain at runtime.
-        library.set_api_key_in_memory(ProviderKind::Esv.secret_name(), "");
+        for provider in
+            [OnlineProvider::Esv, OnlineProvider::Nlt, OnlineProvider::ApiBible, OnlineProvider::YouVersion]
+        {
+            library.set_api_key_in_memory(provider.secret_name(), "");
+        }
         Ok(Arc::new(Bible { library: RwLock::new(library), study: Mutex::new(study), online_updates }))
+    }
+
+    /// Sets (or with an empty/whitespace value, clears) an online provider's API key in memory
+    /// only, without touching plaintext files on disk.
+    pub fn set_online_api_key(&self, provider: OnlineProvider, key: String) {
+        self.library().set_api_key_in_memory(provider.secret_name(), &key);
+    }
+
+    /// Whether a non-empty API key is currently configured in memory for `provider`.
+    pub fn has_online_api_key(&self, provider: OnlineProvider) -> bool {
+        self.library().has_api_key_in_memory(provider.secret_name())
     }
 
     /// Configures the user's ESV API key in memory (never written to plaintext files on disk) and
@@ -505,23 +565,189 @@ impl Bible {
 
     /// Clears the in-memory ESV API key, removes the ESV translation, and clears its cached text.
     pub fn clear_esv_api_key(&self) -> Result<(), BibleError> {
+        self.remove_online_provider(OnlineProvider::Esv)
+    }
+
+    /// Whether an ESV API key is currently configured in memory.
+    pub fn has_esv_api_key(&self) -> bool {
+        self.has_online_api_key(OnlineProvider::Esv)
+    }
+
+    /// Adds the NLT (Tyndale) online translation (persisted in `online.json`, no secrets on disk).
+    /// Works without a key; setting an optional `OnlineProvider::Nlt` key raises the rate limits.
+    pub fn add_nlt(&self) -> Result<String, BibleError> {
         let mut lib = self.library_mut();
-        lib.set_api_key_in_memory(ProviderKind::Esv.secret_name(), "");
+        if let Some(existing) =
+            lib.entries().iter().find(|e| e.online().is_some_and(|o| o.config.provider == ProviderKind::Nlt))
+        {
+            return Ok(existing.meta.id.clone());
+        }
+        let id = lib.add_online(OnlineConfig {
+            id: "nlt".into(),
+            abbrev: "NLT".into(),
+            name: "New Living Translation".into(),
+            provider: ProviderKind::Nlt,
+            copyright: nlt::COPYRIGHT.into(),
+        })?;
+        self.bump_online_version();
+        Ok(id)
+    }
+
+    /// Adds the NET Bible (bible.org) online translation (no key required).
+    pub fn add_net(&self) -> Result<String, BibleError> {
+        let mut lib = self.library_mut();
+        if let Some(existing) =
+            lib.entries().iter().find(|e| e.online().is_some_and(|o| o.config.provider == ProviderKind::Net))
+        {
+            return Ok(existing.meta.id.clone());
+        }
+        let id = lib.add_online(OnlineConfig {
+            id: "net".into(),
+            abbrev: "NET".into(),
+            name: "NET Bible".into(),
+            provider: ProviderKind::Net,
+            copyright: net::COPYRIGHT.into(),
+        })?;
+        self.bump_online_version();
+        Ok(id)
+    }
+
+    /// Adds a Bible from API.Bible (persisted in `online.json`, key kept in host Keychain).
+    pub fn add_api_bible(
+        &self,
+        bible_id: String,
+        abbrev: String,
+        name: String,
+        copyright: String,
+    ) -> Result<String, BibleError> {
+        let mut lib = self.library_mut();
+        let target = ProviderKind::ApiBible { bible_id: bible_id.clone() };
+        if let Some(existing) =
+            lib.entries().iter().find(|e| e.online().is_some_and(|o| o.config.provider == target))
+        {
+            return Ok(existing.meta.id.clone());
+        }
+        let slug = bible_core::import::slug(if abbrev.trim().is_empty() { &bible_id } else { &abbrev });
+        let id = lib.add_online(OnlineConfig {
+            id: format!("api-{slug}"),
+            abbrev,
+            name,
+            provider: target,
+            copyright,
+        })?;
+        self.bump_online_version();
+        Ok(id)
+    }
+
+    /// Adds a Bible from YouVersion Platform (e.g. NIV `"111"`), persisted in `online.json`.
+    pub fn add_youversion_bible(
+        &self,
+        bible_id: String,
+        abbrev: String,
+        name: String,
+        copyright: String,
+    ) -> Result<String, BibleError> {
+        let mut lib = self.library_mut();
+        let target = ProviderKind::YouVersion { bible_id: bible_id.clone() };
+        if let Some(existing) =
+            lib.entries().iter().find(|e| e.online().is_some_and(|o| o.config.provider == target))
+        {
+            return Ok(existing.meta.id.clone());
+        }
+        let slug = bible_core::import::slug(if abbrev.trim().is_empty() { &bible_id } else { &abbrev });
+        let id = lib.add_online(OnlineConfig {
+            id: format!("yv-{slug}"),
+            abbrev,
+            name,
+            provider: target,
+            copyright,
+        })?;
+        self.bump_online_version();
+        Ok(id)
+    }
+
+    /// Removes one online translation and clears its cached text.
+    pub fn remove_online_translation(&self, id: String) -> Result<(), BibleError> {
+        let mut lib = self.library_mut();
+        if lib.get(&id).is_none_or(|e| e.online().is_none()) {
+            return Err(fail(format!("{id} is not an online translation")));
+        }
+        lib.remove(&id)?;
+        self.bump_online_version();
+        Ok(())
+    }
+
+    /// Clears the in-memory API key for `provider`, removes all translations backed by it, and
+    /// clears their cached text.
+    pub fn remove_online_provider(&self, provider: OnlineProvider) -> Result<(), BibleError> {
+        let mut lib = self.library_mut();
+        lib.set_api_key_in_memory(provider.secret_name(), "");
         let ids: Vec<String> = lib
             .entries()
             .iter()
-            .filter(|e| e.online().is_some_and(|o| o.config.provider == ProviderKind::Esv))
+            .filter(|e| e.online().is_some_and(|o| OnlineProvider::from_kind(&o.config.provider) == provider))
             .map(|e| e.meta.id.clone())
             .collect();
         for id in ids {
             lib.remove(&id)?;
         }
+        self.bump_online_version();
         Ok(())
     }
 
-    /// Whether an ESV API key is currently configured in memory.
-    pub fn has_esv_api_key(&self) -> bool {
-        self.library().has_api_key_in_memory(ProviderKind::Esv.secret_name())
+    /// Lists Bibles accessible with an API.Bible key (blocking network call; run off main thread).
+    pub fn list_api_bible_bibles(
+        &self,
+        key: String,
+        language: Option<String>,
+    ) -> Result<Vec<RemoteBibleInfo>, BibleError> {
+        let base = self.library().api_bible_base.clone();
+        let bibles = apibible::list_bibles(&base, key.trim(), language.as_deref())?;
+        Ok(bibles
+            .into_iter()
+            .map(|b| RemoteBibleInfo {
+                id: b.id,
+                abbrev: b.abbreviation,
+                name: b.name,
+                language: b.language,
+                copyright: String::new(),
+            })
+            .collect())
+    }
+
+    /// Lists Bibles accessible with a YouVersion Platform App Key (blocking network call; run off
+    /// the main thread). NIV (`111`) is sorted first when present.
+    pub fn list_youversion_bibles(
+        &self,
+        key: String,
+        language: Option<String>,
+    ) -> Result<Vec<RemoteBibleInfo>, BibleError> {
+        let base = self.library().youversion_base.clone();
+        let bibles = youversion::list_bibles(&base, key.trim(), language.as_deref())?;
+        Ok(bibles
+            .into_iter()
+            .map(|b| RemoteBibleInfo {
+                id: b.id,
+                abbrev: b.abbreviation,
+                name: b.name,
+                language: b.language,
+                copyright: b.copyright,
+            })
+            .collect())
+    }
+
+    /// Records that an online chapter became visible to the reader (API.Bible FUMS reporting).
+    pub fn mark_chapter_displayed(&self, translation: String, index: u16) {
+        let c = ChapterIdx(index.min(CHAPTER_COUNT as u16 - 1));
+        if let Some(online) = self.library().get(&translation).and_then(|e| e.online()).cloned() {
+            online.displayed(c);
+        }
+    }
+
+    /// Attribution notice shown under chapters of an online translation (updated dynamically when
+    /// the provider returns a fresh copyright notice).
+    pub fn online_notice(&self, translation: String) -> Option<String> {
+        self.library().get(&translation).and_then(|e| e.online()).map(|o| o.notice())
     }
 
     /// Clears a cached fetch failure for an online chapter so the next `chapter` call retries it.
@@ -556,18 +782,35 @@ impl Bible {
             .iter()
             .map(|e| {
                 let m = &e.meta;
+                let online = e.online();
+                let (provider, remote_id) = match online {
+                    Some(o) => {
+                        let remote_id = match &o.config.provider {
+                            ProviderKind::Esv => Some("ESV".into()),
+                            ProviderKind::Nlt => Some("NLT".into()),
+                            ProviderKind::Net => Some("NET".into()),
+                            ProviderKind::ApiBible { bible_id } | ProviderKind::YouVersion { bible_id } => {
+                                Some(bible_id.clone())
+                            }
+                        };
+                        (Some(OnlineProvider::from_kind(&o.config.provider)), remote_id)
+                    }
+                    None => (None, None),
+                };
                 TranslationInfo {
                     id: m.id.clone(),
                     abbrev: m.abbrev.clone(),
                     name: m.name.clone(),
                     language: m.language.clone(),
                     license: m.license.clone(),
-                    copyright: e.copyright(),
+                    copyright: online.map_or_else(|| e.copyright(), |o| o.notice()),
                     origin: match m.origin {
                         Origin::Bundled => TranslationOrigin::Bundled,
                         Origin::Imported { .. } => TranslationOrigin::Imported,
                         Origin::Online { .. } => TranslationOrigin::Online,
                     },
+                    provider,
+                    remote_id,
                     year: bible_core::bundled::year(&m.id),
                     description: bible_core::bundled::description(&m.id).map(str::to_string),
                     red_letters: m.red_letters,
@@ -887,12 +1130,37 @@ impl Bible {
     fn local(&self, id: &str) -> Result<Arc<Translation>, BibleError> {
         Ok(self.library().load(id)?)
     }
+
+    fn bump_online_version(&self) {
+        let (lock, cvar) = &*self.online_updates;
+        let mut version = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *version = version.wrapping_add(1);
+        cvar.notify_all();
+    }
 }
 
 /// Where the reader creates a free ESV API application key.
 #[uniffi::export]
 pub fn esv_sign_up_url() -> String {
     esv::SIGN_UP_URL.to_string()
+}
+
+/// Where the reader can request an optional free NLT API key to raise rate limits.
+#[uniffi::export]
+pub fn nlt_sign_up_url() -> String {
+    "https://api.nlt.to".to_string()
+}
+
+/// Where the reader creates an API.Bible key.
+#[uniffi::export]
+pub fn api_bible_sign_up_url() -> String {
+    "https://api.bible".to_string()
+}
+
+/// Where the reader creates a YouVersion Platform App Key (for NIV and other licensed Bibles).
+#[uniffi::export]
+pub fn youversion_sign_up_url() -> String {
+    youversion::SIGN_UP_URL.to_string()
 }
 
 /// The 66 books of the canonical grid.

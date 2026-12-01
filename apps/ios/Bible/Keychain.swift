@@ -8,7 +8,20 @@ import Security
 /// and personal Apple ID / SideStore signing continues to work.
 enum Keychain {
     static let esvAPIKeyAccount = "esv-api-key"
+    static let nltAPIKeyAccount = "nlt-api-key"
+    static let apiBibleAPIKeyAccount = "api-bible-key"
+    static let youVersionAPIKeyAccount = "youversion-api-key"
     private static let service = "dev.bible-rs.ios"
+
+    static func account(for provider: OnlineProvider) -> String? {
+        switch provider {
+        case .esv: esvAPIKeyAccount
+        case .nlt: nltAPIKeyAccount
+        case .net: nil
+        case .apiBible: apiBibleAPIKeyAccount
+        case .youVersion: youVersionAPIKeyAccount
+        }
+    }
 
     enum KeychainError: LocalizedError {
         case unhandled(OSStatus)

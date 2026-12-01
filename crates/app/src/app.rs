@@ -250,6 +250,7 @@ impl History {
 
 pub enum TaskResult {
     Bibles(Result<Vec<bible_core::online::apibible::RemoteBible>, String>),
+    YouVersionBibles(Result<Vec<bible_core::online::youversion::YouVersionBible>, String>),
 }
 
 /// `BIBLE_RS_SCROLL_PROBE`: scrolls continuously and records how long each frame's UI takes.
@@ -574,6 +575,11 @@ impl BibleApp {
                 TaskResult::Bibles(r) => {
                     if let Some(s) = &mut self.settings_ui {
                         s.bibles_loaded(r);
+                    }
+                }
+                TaskResult::YouVersionBibles(r) => {
+                    if let Some(s) = &mut self.settings_ui {
+                        s.youversion_bibles_loaded(r);
                     }
                 }
             }

@@ -120,8 +120,11 @@ final class Store {
     var selection: VerseSelection?
     /// Bumped whenever highlights, notes or bookmarks change.
     private(set) var marksVersion = 0
-    /// Whether the user has configured an ESV API key (stored in Keychain, never bundled).
+    /// Whether the user has configured API keys (stored in device-local Keychain, never bundled).
     private(set) var hasESVKey = false
+    private(set) var hasNLTKey = false
+    private(set) var hasAPIBibleKey = false
+    private(set) var hasYouVersionKey = false
     /// Advances when an online chapter finishes fetching/failing or online settings change.
     private(set) var onlineVersion: UInt64 = 0
     /// Status of the chapter currently at the reading line (for loading/offline/error controls).
@@ -158,8 +161,21 @@ final class Store {
     init() {
         let bible = Self.openBible()
         let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
-        if !isUITest, let esvKey = Keychain.load(account: Keychain.esvAPIKeyAccount) {
-            try? bible.setEsvApiKey(key: esvKey)
+        if !isUITest {
+            if let esvKey = Keychain.load(account: Keychain.esvAPIKeyAccount) {
+                try? bible.setEsvApiKey(key: esvKey)
+            } else {
+                try? bible.clearEsvApiKey()
+            }
+            if let nltKey = Keychain.load(account: Keychain.nltAPIKeyAccount) {
+                bible.setOnlineApiKey(provider: .nlt, key: nltKey)
+            }
+            if let apiBibleKey = Keychain.load(account: Keychain.apiBibleAPIKeyAccount) {
+                bible.setOnlineApiKey(provider: .apiBible, key: apiBibleKey)
+            }
+            if let youVersionKey = Keychain.load(account: Keychain.youVersionAPIKeyAccount) {
+                bible.setOnlineApiKey(provider: .youVersion, key: youVersionKey)
+            }
         } else {
             try? bible.clearEsvApiKey()
         }
@@ -181,6 +197,9 @@ final class Store {
         sections = bibleSections()
         self.translations = translations
         self.hasESVKey = bible.hasEsvApiKey()
+        self.hasNLTKey = bible.hasOnlineApiKey(provider: .nlt)
+        self.hasAPIBibleKey = bible.hasOnlineApiKey(provider: .apiBible)
+        self.hasYouVersionKey = bible.hasOnlineApiKey(provider: .youVersion)
         self.onlineVersion = bible.onlineVersion()
         self.settings = settings
         self.position = position
@@ -263,12 +282,49 @@ final class Store {
         warm()
     }
 
-    // MARK: Online translations (ESV)
+    // MARK: Online translations
 
-    /// A local (offline-capable) translation to fall back to when offline or clearing ESV.
+    /// A local (offline-capable) translation to fall back to when offline or removing an online translation.
     var localFallbackTranslation: TranslationInfo? {
         translations.first { $0.id == "kjv" && $0.origin != .online }
             ?? translations.first { $0.origin != .online }
+    }
+
+    var onlineTranslations: [TranslationInfo] {
+        translations.filter { $0.origin == .online }
+    }
+
+    var hasNLT: Bool { translations.contains { $0.provider == .nlt } }
+    var hasNET: Bool { translations.contains { $0.provider == .net } }
+
+    func hasAPIKey(for provider: OnlineProvider) -> Bool {
+        switch provider {
+        case .esv: hasESVKey
+        case .nlt: hasNLTKey
+        case .net: false
+        case .apiBible: hasAPIBibleKey
+        case .youVersion: hasYouVersionKey
+        }
+    }
+
+    func installedBibles(for provider: OnlineProvider) -> [TranslationInfo] {
+        translations.filter { $0.provider == provider }
+    }
+
+    func isRemoteBibleAdded(id: String, provider: OnlineProvider) -> Bool {
+        translations.contains { $0.provider == provider && $0.remoteId == id }
+    }
+
+    private func refreshOnlineState() {
+        translations = bible.translations()
+        hasESVKey = bible.hasEsvApiKey()
+        hasNLTKey = bible.hasOnlineApiKey(provider: .nlt)
+        hasAPIBibleKey = bible.hasOnlineApiKey(provider: .apiBible)
+        hasYouVersionKey = bible.hasOnlineApiKey(provider: .youVersion)
+        if !translations.contains(where: { $0.id == settings.translation }) {
+            settings.translation = localFallbackTranslation?.id ?? translations.first?.id ?? "kjv"
+        }
+        onlineVersion = bible.onlineVersion()
     }
 
     /// Saves the user's ESV API key to iOS Keychain and enables ESV in memory.
@@ -290,9 +346,7 @@ final class Store {
             show("Couldn’t save ESV key: \(error.localizedDescription)")
             return false
         }
-        translations = bible.translations()
-        hasESVKey = bible.hasEsvApiKey()
-        onlineVersion = bible.onlineVersion()
+        refreshOnlineState()
         show(wasConfigured ? "ESV key updated" : "ESV added to translations")
         return true
     }
@@ -311,20 +365,220 @@ final class Store {
         onlineWaitTask?.cancel()
         onlineWaitTask = nil
         try? bible.clearEsvApiKey()
-        translations = bible.translations()
-        hasESVKey = bible.hasEsvApiKey()
-        if !translations.contains(where: { $0.id == settings.translation }) {
-            settings.translation = localFallbackTranslation?.id ?? translations.first?.id ?? "kjv"
-        }
-        onlineVersion = bible.onlineVersion()
+        refreshOnlineState()
         show("ESV key removed")
+    }
+
+    /// Enables or disables the NLT online translation (works without a key; optional key raises limits).
+    func setNLTEnabled(_ enabled: Bool) {
+        do {
+            if enabled {
+                _ = try bible.addNlt()
+                refreshOnlineState()
+                show("NLT added to translations")
+            } else if let nlt = translations.first(where: { $0.provider == .nlt }) {
+                try bible.removeOnlineTranslation(id: nlt.id)
+                refreshOnlineState()
+                show("NLT removed")
+            }
+        } catch {
+            show("Couldn’t update NLT: \(error.localizedDescription)")
+        }
+    }
+
+    /// Saves an optional NLT API key to Keychain (raising rate limits) and enables NLT if needed.
+    @discardableResult
+    func setNLTAPIKey(_ rawKey: String) -> Bool {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            clearNLTAPIKey()
+            return true
+        }
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        do {
+            if !isUITest {
+                try Keychain.save(trimmed, account: Keychain.nltAPIKeyAccount)
+            }
+            bible.setOnlineApiKey(provider: .nlt, key: trimmed)
+            if !hasNLT {
+                _ = try bible.addNlt()
+            }
+        } catch {
+            show("Couldn’t save NLT key: \(error.localizedDescription)")
+            return false
+        }
+        refreshOnlineState()
+        show("NLT key saved")
+        return true
+    }
+
+    /// Removes the optional NLT API key from Keychain (NLT continues working anonymously if enabled).
+    func clearNLTAPIKey() {
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        if !isUITest {
+            do {
+                try Keychain.delete(account: Keychain.nltAPIKeyAccount)
+            } catch {
+                show("Couldn’t clear NLT key: \(error.localizedDescription)")
+                return
+            }
+        }
+        bible.setOnlineApiKey(provider: .nlt, key: "")
+        refreshOnlineState()
+        show("NLT key removed")
+    }
+
+    /// Enables or disables the NET Bible online translation (no key required).
+    func setNETEnabled(_ enabled: Bool) {
+        do {
+            if enabled {
+                _ = try bible.addNet()
+                refreshOnlineState()
+                show("NET added to translations")
+            } else if let net = translations.first(where: { $0.provider == .net }) {
+                try bible.removeOnlineTranslation(id: net.id)
+                refreshOnlineState()
+                show("NET removed")
+            }
+        } catch {
+            show("Couldn’t update NET: \(error.localizedDescription)")
+        }
+    }
+
+    /// Saves a Keychain API key for a catalog provider (YouVersion Platform or API.Bible).
+    @discardableResult
+    func setOnlineAPIKey(_ rawKey: String, for provider: OnlineProvider) -> Bool {
+        if provider == .esv { return setESVAPIKey(rawKey) }
+        if provider == .nlt { return setNLTAPIKey(rawKey) }
+        guard let account = Keychain.account(for: provider) else { return false }
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            clearOnlineAPIKey(for: provider)
+            return true
+        }
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        if !isUITest {
+            do {
+                try Keychain.save(trimmed, account: account)
+            } catch {
+                show("Couldn’t save key: \(error.localizedDescription)")
+                return false
+            }
+        }
+        bible.setOnlineApiKey(provider: provider, key: trimmed)
+        refreshOnlineState()
+        show(provider == .youVersion ? "YouVersion key saved" : "API.Bible key saved")
+        return true
+    }
+
+    /// Deletes a provider's Keychain API key and removes all translations backed by it.
+    func clearOnlineAPIKey(for provider: OnlineProvider) {
+        if provider == .esv {
+            clearESVAPIKey()
+            return
+        }
+        if provider == .nlt {
+            clearNLTAPIKey()
+            return
+        }
+        guard let account = Keychain.account(for: provider) else { return }
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--uitest")
+        if !isUITest {
+            do {
+                try Keychain.delete(account: account)
+            } catch {
+                show("Couldn’t clear key: \(error.localizedDescription)")
+                return
+            }
+        }
+        onlineWaitTask?.cancel()
+        onlineWaitTask = nil
+        try? bible.removeOnlineProvider(provider: provider)
+        refreshOnlineState()
+        show(provider == .youVersion ? "YouVersion key removed" : "API.Bible key removed")
+    }
+
+    /// Fetches the catalog of Bibles accessible with the user's YouVersion Platform or API.Bible key.
+    func listRemoteBibles(for provider: OnlineProvider, draftKey: String? = nil) async throws -> [RemoteBibleInfo] {
+        guard let account = Keychain.account(for: provider) else { return [] }
+        let key: String
+        if let draft = draftKey?.trimmingCharacters(in: .whitespacesAndNewlines), !draft.isEmpty {
+            guard setOnlineAPIKey(draft, for: provider) else { return [] }
+            key = draft
+        } else if let stored = Keychain.load(account: account) {
+            key = stored
+        } else {
+            throw NSError(
+                domain: "dev.bible-rs.ios", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Save your API key first."]
+            )
+        }
+        let bible = bible
+        return try await Task.detached(priority: .userInitiated) { () throws -> [RemoteBibleInfo] in
+            switch provider {
+            case .youVersion:
+                return try bible.listYouversionBibles(key: key, language: "eng")
+            case .apiBible:
+                return try bible.listApiBibleBibles(key: key, language: "eng")
+            default:
+                return []
+            }
+        }.value
+    }
+
+    /// Activates or removes a Bible chosen from YouVersion Platform or API.Bible.
+    func toggleRemoteBible(_ remote: RemoteBibleInfo, provider: OnlineProvider) {
+        do {
+            if let existing = translations.first(where: { $0.provider == provider && $0.remoteId == remote.id }) {
+                try bible.removeOnlineTranslation(id: existing.id)
+                refreshOnlineState()
+                show("\(remote.abbrev) removed")
+            } else {
+                let id: String
+                switch provider {
+                case .youVersion:
+                    id = try bible.addYouversionBible(
+                        bibleId: remote.id, abbrev: remote.abbrev, name: remote.name, copyright: remote.copyright)
+                case .apiBible:
+                    id = try bible.addApiBible(
+                        bibleId: remote.id, abbrev: remote.abbrev, name: remote.name, copyright: remote.copyright)
+                default:
+                    return
+                }
+                refreshOnlineState()
+                settings.translation = id
+                show("\(remote.abbrev) added to translations")
+            }
+        } catch {
+            show("Couldn’t update \(remote.abbrev): \(error.localizedDescription)")
+        }
+    }
+
+    func removeOnlineTranslation(id: String) {
+        let abbrev = translations.first { $0.id == id }?.abbrev ?? id
+        do {
+            try bible.removeOnlineTranslation(id: id)
+            refreshOnlineState()
+            show("\(abbrev) removed")
+        } catch {
+            show("Couldn’t remove \(abbrev): \(error.localizedDescription)")
+        }
+    }
+
+    /// Reports that an online chapter is visible to the reader (API.Bible FUMS).
+    func markChapterDisplayed(_ chapter: Int) {
+        guard translation?.origin == .online else { return }
+        bible.markChapterDisplayed(translation: settings.translation, index: UInt16(chapter))
     }
 
     /// Waits off the main thread for an in-flight online chapter fetch to complete or fail.
     func waitForOnlineChapters(since version: UInt64) {
         let current = bible.onlineVersion()
         if current != version {
-            if current != onlineVersion { onlineVersion = current }
+            if current != onlineVersion {
+                translations = bible.translations()
+                onlineVersion = current
+            }
             return
         }
         guard onlineWaitTask == nil else { return }
@@ -340,6 +594,7 @@ final class Store {
                 guard let self else { return }
                 self.onlineWaitTask = nil
                 if next != self.onlineVersion {
+                    self.translations = self.bible.translations()
                     self.onlineVersion = next
                 }
             }

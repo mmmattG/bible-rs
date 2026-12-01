@@ -494,3 +494,80 @@ fn esv_key_configures_in_memory_without_persisting_secrets() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn online_providers_nlt_net_apibible_youversion_never_persist_secrets() {
+    let (bible, dir) = open("online-all");
+    assert_eq!(nlt_sign_up_url(), "https://api.nlt.to");
+    assert_eq!(api_bible_sign_up_url(), "https://api.bible");
+    assert_eq!(youversion_sign_up_url(), "https://platform.youversion.com");
+
+    // NLT and NET can be added with no API keys; NLT also accepts an optional key in memory.
+    let nlt_id = bible.add_nlt().unwrap();
+    assert_eq!(nlt_id, "nlt");
+    assert_eq!(bible.add_nlt().unwrap(), "nlt"); // idempotent
+    let net_id = bible.add_net().unwrap();
+    assert_eq!(net_id, "net");
+
+    bible.set_online_api_key(OnlineProvider::Nlt, "  nlt-key-1  ".into());
+    assert!(bible.has_online_api_key(OnlineProvider::Nlt));
+
+    // YouVersion Platform (e.g. NIV 111) and API.Bible store keys in memory only while persisting
+    // non-secret translation entries in online.json.
+    bible.set_online_api_key(OnlineProvider::YouVersion, "yv-key-1".into());
+    let niv_id = bible
+        .add_youversion_bible(
+            "111".into(),
+            "NIV".into(),
+            "New International Version".into(),
+            "Test NIV notice".into(),
+        )
+        .unwrap();
+    assert_eq!(niv_id, "yv-niv");
+
+    bible.set_online_api_key(OnlineProvider::ApiBible, "ab-key-1".into());
+    let csb_id = bible
+        .add_api_bible("csb-01".into(), "CSB".into(), "Christian Standard Bible".into(), String::new())
+        .unwrap();
+    assert_eq!(csb_id, "api-csb");
+
+    let all = bible.translations();
+    let niv = all.iter().find(|t| t.id == "yv-niv").expect("NIV added");
+    assert_eq!(niv.provider, Some(OnlineProvider::YouVersion));
+    assert_eq!(niv.remote_id.as_deref(), Some("111"));
+    assert_eq!(niv.copyright, "Test NIV notice");
+
+    let csb = all.iter().find(|t| t.id == "api-csb").expect("CSB added");
+    assert_eq!(csb.provider, Some(OnlineProvider::ApiBible));
+    assert_eq!(csb.remote_id.as_deref(), Some("csb-01"));
+    assert!(csb.copyright.contains("API.Bible"));
+
+    // Plaintext secrets.json is never created; online.json contains no keys.
+    assert!(!dir.join("secrets.json").exists());
+    let online_json = std::fs::read_to_string(dir.join("online.json")).unwrap();
+    assert!(!online_json.contains("nlt-key-1"));
+    assert!(!online_json.contains("yv-key-1"));
+    assert!(!online_json.contains("ab-key-1"));
+
+    // Reopening preserves the non-secret online selections while keys start empty until hydrated
+    // from the host keychain.
+    let reopened = Bible::new(dir.to_string_lossy().into()).unwrap();
+    assert!(!reopened.has_online_api_key(OnlineProvider::Nlt));
+    assert!(!reopened.has_online_api_key(OnlineProvider::YouVersion));
+    assert!(!reopened.has_online_api_key(OnlineProvider::ApiBible));
+    assert!(reopened.translations().iter().any(|t| t.id == "yv-niv"));
+    assert!(reopened.translations().iter().any(|t| t.id == "nlt"));
+    assert!(reopened.translations().iter().any(|t| t.id == "net"));
+    drop(reopened);
+
+    // Removing a single translation or an entire provider cleans up properly.
+    bible.remove_online_translation("net".into()).unwrap();
+    assert!(!bible.translations().iter().any(|t| t.id == "net"));
+    assert!(bible.remove_online_translation("kjv".into()).is_err());
+
+    bible.remove_online_provider(OnlineProvider::YouVersion).unwrap();
+    assert!(!bible.has_online_api_key(OnlineProvider::YouVersion));
+    assert!(!bible.translations().iter().any(|t| t.id == "yv-niv"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

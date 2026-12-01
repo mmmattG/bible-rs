@@ -13,6 +13,7 @@ use bible_core::online::apibible::{ApiBible, list_bibles};
 use bible_core::online::esv::Esv;
 use bible_core::online::net::Net;
 use bible_core::online::nlt::Nlt;
+use bible_core::online::youversion::{self, YouVersion};
 use bible_core::online::{OnlineConfig, ProviderKind};
 
 /// Keeps these tests out of the user's own Keychain entries (macOS stores API keys there).
@@ -353,5 +354,66 @@ fn net_fetches_without_a_key() {
     assert!(online.notice().contains("Biblical Studies Press"));
     assert!(!online.needs_key());
     assert!(log.lock().unwrap()[0].path.contains("type=json"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Public-domain (KJV) wording inside YouVersion Platform JSON/HTML response shapes.
+const YV_PASSAGE_BODY: &str = r#"{"id":"JHN.3","reference":"John 3","content":"<div class=\"yv-content\"><div class=\"s1\">Jesus and Nicodemus</div><div class=\"p\"><span class=\"yv-v\" v=\"16\"><span class=\"yv-vlbl\">16 </span>For God so loved the world, that he gave his only begotten Son.</span></div></div>"}"#;
+
+#[test]
+fn youversion_lists_bibles_fetches_and_attaches_copyright() {
+    isolate_keychain();
+    let (base, log) = serve(Arc::new(|path: &str| {
+        if path.starts_with("/v1/bibles?language_ranges[]=eng") {
+            (
+                200,
+                r#"{"data":[
+                    {"id":3034,"abbreviation":"BSB","title":"Berean Standard Bible","language_tag":"en","copyright":"Public Domain"},
+                    {"id":111,"abbreviation":"NIV","title":"New International Version","language_tag":"en","copyright":"Test NIV copyright notice"}
+                ]}"#
+                .into(),
+            )
+        } else if path == "/v1/bibles/111" {
+            (200, r#"{"id":111,"abbreviation":"NIV","copyright":"Test NIV copyright notice"}"#.into())
+        } else if path.starts_with("/v1/bibles/111/passages/JHN.3?format=html") {
+            (200, YV_PASSAGE_BODY.to_string())
+        } else {
+            (404, "{}".into())
+        }
+    }));
+
+    let bibles = youversion::list_bibles(&format!("{base}/v1"), "YVKEY", Some("eng")).unwrap();
+    assert_eq!(bibles.len(), 2);
+    // NIV (111) is sorted first when present.
+    assert_eq!(bibles[0].id, "111");
+    assert_eq!(bibles[0].abbreviation, "NIV");
+    assert_eq!(bibles[0].copyright, "Test NIV copyright notice");
+
+    let dir = temp_dir("youversion");
+    let (notify, rx) = notifier();
+    let mut lib = Library::open(&dir, notify);
+    let cfg = OnlineConfig {
+        id: "yv-niv".into(),
+        abbrev: "NIV".into(),
+        name: "New International Version".into(),
+        provider: ProviderKind::YouVersion { bible_id: "111".into() },
+        copyright: String::new(),
+    };
+    lib.add_online_with_source(cfg, Arc::new(YouVersion::with_base(&format!("{base}/v1"), "111")));
+    let jn3 = ChapterIdx::new(BookId(42), 3).unwrap();
+    assert!(matches!(lib.chapter("yv-niv", jn3), Chapter::NoKey));
+
+    lib.set_api_key("youversion-api-key", "YVKEY").unwrap();
+    let Chapter::Ready(t) = wait_ready(&lib, "yv-niv", jn3, &rx) else { panic!("not ready") };
+    assert_eq!(
+        t.find(VerseRef::new(BookId(42), 3, 16)).unwrap().plain_text(),
+        "For God so loved the world, that he gave his only begotten Son."
+    );
+    let online = lib.get("yv-niv").unwrap().online().unwrap().clone();
+    assert_eq!(online.notice(), "Test NIV copyright notice");
+    let requests = log.lock().unwrap();
+    assert!(requests.iter().any(|r| r.path.starts_with("/v1/bibles/111/passages/JHN.3")));
+    assert!(requests.iter().any(|r| r.headers.iter().any(|(k, v)| k == "x-yvp-app-key" && v == "YVKEY")));
+    lib.set_api_key("youversion-api-key", "").unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

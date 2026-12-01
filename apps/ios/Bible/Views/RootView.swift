@@ -265,7 +265,7 @@ private struct OnlineStatusBar: View {
                         .accessibilityIdentifier("online-fallback")
                 }
             case .noKey:
-                Button("Add ESV Key") { store.sheet = .settings }
+                Button("Add \(store.translation?.abbrev ?? "API") Key") { store.sheet = .settings }
                     .font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("online-settings")
                 if let fallback = store.localFallbackTranslation {

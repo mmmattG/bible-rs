@@ -20,6 +20,7 @@ pub mod apibible;
 pub mod esv;
 pub mod net;
 pub mod nlt;
+pub mod youversion;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,7 @@ pub struct OnlineConfig {
 pub enum ProviderKind {
     Esv,
     ApiBible { bible_id: String },
+    YouVersion { bible_id: String },
     Nlt,
     Net,
 }
@@ -59,6 +61,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Esv => "esv-api-key",
             ProviderKind::ApiBible { .. } => "api-bible-key",
+            ProviderKind::YouVersion { .. } => "youversion-api-key",
             ProviderKind::Nlt => "nlt-api-key",
             ProviderKind::Net => "net-api-key",
         }
@@ -68,7 +71,8 @@ impl ProviderKind {
     pub fn host(&self) -> &'static str {
         match self {
             ProviderKind::Esv => "api.esv.org",
-            ProviderKind::ApiBible { .. } => "api.scripture.api.bible",
+            ProviderKind::ApiBible { .. } => "rest.api.bible",
+            ProviderKind::YouVersion { .. } => "api.youversion.com",
             ProviderKind::Nlt => "api.nlt.to",
             ProviderKind::Net => "labs.bible.org",
         }
@@ -78,6 +82,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Esv => "ESV API (Crossway)",
             ProviderKind::ApiBible { .. } => "API.Bible",
+            ProviderKind::YouVersion { .. } => "YouVersion Platform",
             ProviderKind::Nlt => "NLT API (Tyndale)",
             ProviderKind::Net => "NET Bible API (bible.org)",
         }
@@ -88,6 +93,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Esv => "https://www.esv.org",
             ProviderKind::ApiBible { .. } => "https://api.bible",
+            ProviderKind::YouVersion { .. } => "https://www.youversion.com",
             ProviderKind::Nlt => "https://www.newlivingtranslation.com",
             ProviderKind::Net => "http://netbible.org",
         }
@@ -194,12 +200,15 @@ impl OnlineTranslation {
                 provider: match &config.provider {
                     ProviderKind::Esv => "esv".into(),
                     ProviderKind::ApiBible { .. } => "api.bible".into(),
+                    ProviderKind::YouVersion { .. } => "youversion".into(),
                     ProviderKind::Nlt => "nlt".into(),
                     ProviderKind::Net => "net".into(),
                 },
                 remote_id: match &config.provider {
                     ProviderKind::Esv => "ESV".into(),
-                    ProviderKind::ApiBible { bible_id } => bible_id.clone(),
+                    ProviderKind::ApiBible { bible_id } | ProviderKind::YouVersion { bible_id } => {
+                        bible_id.clone()
+                    }
                     ProviderKind::Nlt => "NLT".into(),
                     ProviderKind::Net => "NET".into(),
                 },
@@ -245,6 +254,13 @@ impl OnlineTranslation {
         match self.config.provider {
             ProviderKind::ApiBible { .. } => {
                 format!("{copyright} Provided by API.Bible (api.bible).").trim().to_string()
+            }
+            ProviderKind::YouVersion { .. } => {
+                if copyright.is_empty() {
+                    "Provided by YouVersion Platform (youversion.com).".to_string()
+                } else {
+                    copyright
+                }
             }
             _ => copyright,
         }

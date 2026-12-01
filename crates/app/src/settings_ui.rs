@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 use bible_core::library::{EntryKind, Library};
 use bible_core::model::Origin;
 use bible_core::online::apibible::RemoteBible;
+use bible_core::online::youversion::YouVersionBible;
 use bible_core::online::{OnlineConfig, ProviderKind};
 use bible_core::study::StudyStore;
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -45,9 +46,13 @@ pub struct SettingsUi {
     esv_key: String,
     nlt_key: String,
     apibible_key: String,
+    youversion_key: String,
     bibles: Option<Result<Vec<RemoteBible>, String>>,
     loading_bibles: bool,
     bible_filter: String,
+    yv_bibles: Option<Result<Vec<YouVersionBible>, String>>,
+    loading_yv_bibles: bool,
+    yv_filter: String,
     message: Option<String>,
     /// Every bundled translation in the Installed list, rather than the reading ones.
     show_all_bundled: bool,
@@ -67,9 +72,13 @@ impl SettingsUi {
             esv_key: library.api_key("esv-api-key").unwrap_or_default(),
             nlt_key: library.api_key("nlt-api-key").unwrap_or_default(),
             apibible_key: library.api_key("api-bible-key").unwrap_or_default(),
+            youversion_key: library.api_key("youversion-api-key").unwrap_or_default(),
             bibles: None,
             loading_bibles: false,
             bible_filter: String::new(),
+            yv_bibles: None,
+            loading_yv_bibles: false,
+            yv_filter: String::new(),
             message: None,
             show_all_bundled: false,
             shortcut_filter: String::new(),
@@ -82,6 +91,11 @@ impl SettingsUi {
     pub fn bibles_loaded(&mut self, r: Result<Vec<RemoteBible>, String>) {
         self.loading_bibles = false;
         self.bibles = Some(r);
+    }
+
+    pub fn youversion_bibles_loaded(&mut self, r: Result<Vec<YouVersionBible>, String>) {
+        self.loading_yv_bibles = false;
+        self.yv_bibles = Some(r);
     }
 
     /// Shortcuts (frame 26): every shortcut by group; a row that does one thing takes a new
@@ -1098,6 +1112,7 @@ impl SettingsUi {
         let esv_saved = library.api_key("esv-api-key").unwrap_or_default();
         let nlt_saved = library.api_key("nlt-api-key").unwrap_or_default();
         let bible_saved = library.api_key("api-bible-key").unwrap_or_default();
+        let yv_saved = library.api_key("youversion-api-key").unwrap_or_default();
         let added = |kind: &ProviderKind| {
             library.entries().iter().any(|e| e.online().is_some_and(|o| o.config.provider == *kind))
         };
@@ -1106,9 +1121,11 @@ impl SettingsUi {
         let mut esv_clicked = false;
         let mut nlt_clicked = false;
         let mut add_net = false;
+        let mut save_yv = false;
+        let mut list_yv_bibles = false;
         let mut save_bible = false;
         let mut list_bibles = false;
-        rows_card(ui, p, &[56.0, 56.0, 56.0, 56.0, 48.0], |ui, i, r| {
+        rows_card(ui, p, &[56.0, 56.0, 56.0, 56.0, 48.0, 56.0, 48.0], |ui, i, r| {
             let right = r.right() - 16.0;
             let cy = r.center().y;
             let field_at = |x: f32| Rect::from_min_size(pos2(x - 10.0 - 220.0, cy - 16.0), vec2(220.0, 32.0));
@@ -1177,8 +1194,50 @@ impl SettingsUi {
                     add_net = trailing.show(ui, p, right, cy, "net").1;
                 }
                 3 => {
-                    row_label(ui, p, r, "API.Bible", Some("scripture.api.bible · your own key"));
-                    let trailing = if self.apibible_key != bible_saved {
+                    row_label(
+                        ui,
+                        p,
+                        r,
+                        "YouVersion Platform",
+                        Some("platform.youversion.com · NIV and licensed Bibles"),
+                    );
+                    let trailing = if self.youversion_key.trim() != yv_saved {
+                        Trailing::Button(Kind::Primary, "Save")
+                    } else if yv_saved.is_empty() {
+                        Trailing::Button(Kind::Secondary, "Get App Key…")
+                    } else {
+                        Trailing::Badge("Connected")
+                    };
+                    let get_key = matches!(trailing, Trailing::Button(_, "Get App Key…"));
+                    let (x, clicked) = trailing.show(ui, p, right, cy, "youversion");
+                    if clicked && get_key {
+                        crate::app::open_url(bible_core::online::youversion::SIGN_UP_URL);
+                    } else {
+                        save_yv = clicked;
+                    }
+                    key_field(
+                        ui,
+                        p,
+                        field_at(x),
+                        &mut self.youversion_key,
+                        "YouVersion App Key",
+                        egui::Id::unique("youversion-api-key"),
+                    );
+                }
+                4 => {
+                    row_label(ui, p, r, "Available with your YouVersion App Key", None);
+                    let label = if self.loading_yv_bibles { "Listing…" } else { "List My Bibles…" };
+                    let enabled = !self.loading_yv_bibles && !self.youversion_key.trim().is_empty();
+                    let (_, resp) = Button::new(Kind::Secondary, label)
+                        .small()
+                        .icon(icons::list)
+                        .enabled(enabled)
+                        .show_right(ui, p, right, cy, ui.scope_id().with("list-yv-bibles"));
+                    list_yv_bibles = resp.clicked();
+                }
+                5 => {
+                    row_label(ui, p, r, "API.Bible", Some("rest.api.bible · your own key"));
+                    let trailing = if self.apibible_key.trim() != bible_saved {
                         Trailing::Button(Kind::Primary, "Save")
                     } else if !bible_saved.is_empty() {
                         Trailing::Badge("Connected")
@@ -1258,6 +1317,24 @@ impl SettingsUi {
                 Err(e) => self.message = Some(format!("{e:#}")),
             }
         }
+        if save_yv {
+            match library.set_api_key("youversion-api-key", &self.youversion_key) {
+                Ok(()) => self.message = None,
+                Err(e) => self.message = Some(format!("Couldn't save the key: {e:#}")),
+            }
+        }
+        if list_yv_bibles {
+            self.loading_yv_bibles = true;
+            let key = self.youversion_key.trim().to_string();
+            let base = library.youversion_base.clone();
+            let tx = tx.clone();
+            let _ = library.set_api_key("youversion-api-key", &key);
+            std::thread::spawn(move || {
+                let r = bible_core::online::youversion::list_bibles(&base, &key, Some("eng"))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TaskResult::YouVersionBibles(r));
+            });
+        }
         if save_bible {
             match library.set_api_key("api-bible-key", &self.apibible_key) {
                 Ok(()) => self.message = None,
@@ -1291,6 +1368,109 @@ impl SettingsUi {
         if let Some(m) = &self.message {
             ui.add_space(8.0);
             footnote(ui, p, m);
+        }
+
+        // YouVersion Platform's list, once fetched: add NIV or any other licensed version.
+        match &self.yv_bibles {
+            Some(Ok(list)) => {
+                ui.add_space(24.0);
+                group_title(ui, p, "Your YouVersion Platform translations");
+                let (fr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                widgets::text_field(
+                    ui,
+                    p,
+                    fr,
+                    &mut self.yv_filter,
+                    "Filter (e.g. NIV, NLT, BSB)",
+                    Some(icons::search),
+                    false,
+                    false,
+                    egui::Id::unique("yv-bible-filter"),
+                );
+                ui.add_space(8.0);
+                let f = self.yv_filter.to_lowercase();
+                let shown: Vec<&YouVersionBible> = list
+                    .iter()
+                    .filter(|b| {
+                        f.is_empty()
+                            || b.name.to_lowercase().contains(&f)
+                            || b.abbreviation.to_lowercase().contains(&f)
+                            || b.id == f
+                    })
+                    .take(40)
+                    .collect();
+                let mut add: Option<YouVersionBible> = None;
+                let heights = vec![44.0; shown.len().max(1)];
+                rows_card(ui, p, &heights, |ui, i, r| {
+                    let Some(b) = shown.get(i) else {
+                        row_label(ui, p, r, "No matches", None);
+                        return;
+                    };
+                    let installed = library.entries().iter().any(|e| {
+                        e.online().is_some_and(|o| {
+                            o.config.provider == ProviderKind::YouVersion { bible_id: b.id.clone() }
+                        })
+                    });
+                    let painter = ui.painter().clone();
+                    painter.text(
+                        pos2(r.left() + 16.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &b.abbreviation,
+                        theme::ui_bold(11.0),
+                        p.accent,
+                    );
+                    let name = crate::pages::elide(&painter, &b.name, &text::UI.font(), r.width() - 200.0);
+                    painter.text(
+                        pos2(r.left() + 72.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        name,
+                        text::UI.font(),
+                        p.ink,
+                    );
+                    if installed {
+                        let w = widgets::badge_width(&painter, widgets::BadgeKind::Neutral, "Added");
+                        widgets::badge(
+                            &painter,
+                            p,
+                            r.right() - 16.0 - w,
+                            r.center().y,
+                            widgets::BadgeKind::Neutral,
+                            "Added",
+                        );
+                    } else if Button::new(Kind::Secondary, "Add")
+                        .small()
+                        .show_right(
+                            ui,
+                            p,
+                            r.right() - 16.0,
+                            r.center().y,
+                            ui.scope_id().with(("add-yv-bible", &b.id)),
+                        )
+                        .1
+                        .clicked()
+                    {
+                        add = Some((*b).clone());
+                    }
+                });
+                if let Some(b) = add {
+                    let cfg = OnlineConfig {
+                        id: format!("yv-{}", bible_core::import::slug(&b.abbreviation)),
+                        abbrev: b.abbreviation.clone(),
+                        name: b.name.clone(),
+                        provider: ProviderKind::YouVersion { bible_id: b.id.clone() },
+                        copyright: b.copyright.clone(),
+                    };
+                    match library.add_online(cfg) {
+                        Ok(id) => actions.push(Action::SetTranslation(id)),
+                        Err(e) => self.message = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                ui.add_space(8.0);
+                footnote(ui, p, e);
+            }
+            None => {}
         }
 
         // API.Bible's list, once fetched: add any of them.

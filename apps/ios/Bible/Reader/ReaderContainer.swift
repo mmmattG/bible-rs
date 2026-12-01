@@ -39,7 +39,7 @@ struct ReaderContainer: UIViewRepresentable {
         let options = style.options
         let info = store.translation
         let isOnline = info?.origin == .online
-        let notice = isOnline ? info?.copyright : nil
+        let notice = isOnline ? (bible.onlineNotice(translation: translation) ?? info?.copyright) : nil
         view.source = ChapterSource(
             content: { bible.chapter(translation: translation, index: UInt16($0), options: options) },
             marks: { bible.marks(translation: translation, chapter: UInt16($0)) },
@@ -76,6 +76,7 @@ struct ReaderContainer: UIViewRepresentable {
 
         func reader(_ reader: ReaderView, didReach chapter: Int, verse: Int) {
             store.reached(chapter, verse: verse)
+            store.markChapterDisplayed(chapter)
         }
 
         func reader(_ reader: ReaderView, didTapVerse verse: Int, inChapter chapter: Int) {
@@ -116,7 +117,11 @@ struct ReaderContainer: UIViewRepresentable {
 
         func reader(_ reader: ReaderView, didChangeChapterStatus status: ChapterStatus) {
             DispatchQueue.main.async { [weak self] in
-                self?.store.updateChapterStatus(status)
+                guard let self else { return }
+                self.store.updateChapterStatus(status)
+                if status == .ready {
+                    self.store.markChapterDisplayed(self.store.position.chapter)
+                }
             }
         }
     }
