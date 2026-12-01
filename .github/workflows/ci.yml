@@ -12,7 +12,7 @@ env:
 jobs:
   linux:
     name: Linux · fmt, clippy, tests, benchmarks
-    runs-on: ${{ vars.USE_BLACKSMITH == 'true' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -38,7 +38,7 @@ jobs:
 
   windows:
     name: Windows · clippy, tests, unsigned installer
-    runs-on: ${{ vars.USE_BLACKSMITH == 'true' && 'blacksmith-4vcpu-windows-2025' || 'windows-latest' }}
+    runs-on: windows-latest
     defaults:
       run:
         shell: bash
@@ -114,7 +114,7 @@ jobs:
 
   objects:
     name: Object specs · schema, verses and quotes
-    runs-on: ${{ vars.USE_BLACKSMITH == 'true' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -131,7 +131,7 @@ jobs:
 
   ios:
     name: iOS · framework, simulator and device builds
-    runs-on: ${{ vars.USE_BLACKSMITH == 'true' && 'blacksmith-6vcpu-macos-latest' || 'macos-latest' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: App Store listing within App Store Connect's limits
@@ -151,7 +151,7 @@ jobs:
 
   macos:
     name: macOS · build, tests, universal app and DMG
-    runs-on: ${{ vars.USE_BLACKSMITH == 'true' && 'blacksmith-6vcpu-macos-latest' || 'macos-latest' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
