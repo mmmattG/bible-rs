@@ -1,0 +1,262 @@
+# Builds an unsigned iOS .ipa for SideStore / AltStore (with iCloud entitlements omitted for
+# personal Apple ID signing), publishes it to a GitHub Release, and updates source.json on the
+# fork's default branch.
+#
+# Triggers:
+#   - Manual (workflow_dispatch) from Actions tab or `gh workflow run ios-sidestore.yml`
+#   - Pushing an `ios-v*` tag (kept separate from upstream's `v*` tag trigger in release.yml)
+name: iOS SideStore Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag (default: ios-v<version>-b<build>)"
+        required: false
+        type: string
+      version:
+        description: "Override CFBundleShortVersionString (default: Cargo.toml version)"
+        required: false
+        type: string
+      build_number:
+        description: "Override CFBundleVersion (default: git commit count)"
+        required: false
+        type: string
+      release_notes:
+        description: "Release notes for GitHub Release and SideStore (default: auto-generated)"
+        required: false
+        type: string
+      update_source:
+        description: "Commit updated source.json to source_branch"
+        required: false
+        default: true
+        type: boolean
+      source_branch:
+        description: "Branch hosting source.json"
+        required: false
+        default: main
+        type: string
+  push:
+    tags:
+      - "ios-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-sidestore-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sidestore:
+    name: Build unsigned IPA, publish release & update source.json
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history is required so `git rev-list --count HEAD` produces a monotonically
+          # increasing CFBundleVersion (buildVersion) for SideStore update detection.
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen && xcodebuild -version
+
+      - name: Resolve release version, tag, and notes
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          INPUT_SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+
+          version="${INPUT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
+          build_number="${INPUT_BUILD_NUMBER:-$(git rev-list --count HEAD)}"
+          source_branch="${INPUT_SOURCE_BRANCH:-main}"
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="ios-v${version}-b${build_number}"
+          fi
+
+          release_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          notes_file="$RUNNER_TEMP/release-notes.txt"
+
+          if [[ -n "$INPUT_NOTES" ]]; then
+            printf '%s\n' "$INPUT_NOTES" > "$notes_file"
+          else
+            prev_tag="$(git describe --tags --abbrev=0 --match 'ios-v*' HEAD^ 2>/dev/null || true)"
+            if [[ -n "$prev_tag" ]]; then
+              {
+                printf 'Changes since %s:\n\n' "$prev_tag"
+                git log --no-merges --pretty=format:'• %s (%h)' "${prev_tag}..HEAD"
+                printf '\n'
+              } > "$notes_file"
+            else
+              {
+                cat apps/ios/AppStore/metadata/en-US/release_notes.txt
+                printf '\n\nCommit: %s (%s)\n' "$(git log -1 --pretty=%s)" "$(git rev-parse --short HEAD)"
+              } > "$notes_file"
+            fi
+          fi
+
+          {
+            echo "version=$version"
+            echo "build_number=$build_number"
+            echo "tag=$tag"
+            echo "release_date=$release_date"
+            echo "notes_file=$notes_file"
+            echo "source_branch=$source_branch"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build unsigned SideStore IPA
+        id: build
+        env:
+          VERSION_OVERRIDE: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          scripts/package-ios-sidestore.sh
+          python3 - dist/ios/ipa-metadata.json >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              m = json.load(f)
+          for k, v in (
+              ("ipa_path", m["ipaPath"]),
+              ("ipa_name", m["ipaName"]),
+              ("bundle_id", m["bundleIdentifier"]),
+              ("version", m["version"]),
+              ("build_version", m["buildVersion"]),
+              ("min_os_version", m["minOSVersion"]),
+              ("size", m["size"]),
+              ("sha256", m["sha256"]),
+          ):
+              print(f"{k}={v}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bible-ios-${{ steps.meta.outputs.tag }}-unsigned
+          path: |
+            ${{ steps.build.outputs.ipa_path }}
+            dist/ios/ipa-metadata.json
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IPA_PATH: ${{ steps.build.outputs.ipa_path }}
+          IPA_NAME: ${{ steps.build.outputs.ipa_name }}
+          VERSION: ${{ steps.build.outputs.version }}
+          BUILD_VERSION: ${{ steps.build.outputs.build_version }}
+          NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          title="Bible iOS ${VERSION} (build ${BUILD_VERSION})"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA_PATH" --clobber
+            gh release edit "$TAG" --title "$title" --notes-file "$NOTES_FILE" --draft=false
+          else
+            if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+              gh release create "$TAG" "$IPA_PATH" --verify-tag \
+                --title "$title" --notes-file "$NOTES_FILE"
+            else
+              gh release create "$TAG" "$IPA_PATH" --target "$GITHUB_SHA" \
+                --title "$title" --notes-file "$NOTES_FILE"
+            fi
+          fi
+
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA_NAME}"
+          release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          curl -fsIL --retry 5 --retry-delay 3 "$download_url" >/dev/null
+
+          {
+            echo "download_url=$download_url"
+            echo "release_url=$release_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update source.json on source branch
+        if: github.event_name == 'push' || inputs.update_source
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_BRANCH: ${{ steps.meta.outputs.source_branch }}
+          DOWNLOAD_URL: ${{ steps.release.outputs.download_url }}
+          RELEASE_DATE: ${{ steps.meta.outputs.release_date }}
+          NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+
+          source_url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${SOURCE_BRANCH}/source.json"
+          icon_url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${SOURCE_BRANCH}/apps/ios/Bible/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+
+          git fetch origin "$SOURCE_BRANCH"
+          worktree="$RUNNER_TEMP/source-branch"
+          trap 'git worktree remove --force "$worktree" 2>/dev/null || true' EXIT
+          git worktree add --detach "$worktree" "origin/${SOURCE_BRANCH}"
+
+          if [[ ! -f "$worktree/source.json" ]]; then
+            cp source.json "$worktree/source.json"
+          fi
+
+          python3 scripts/update-sidestore-source.py \
+            --source "$worktree/source.json" \
+            --metadata dist/ios/ipa-metadata.json \
+            --download-url "$DOWNLOAD_URL" \
+            --date "$RELEASE_DATE" \
+            --notes-file "$NOTES_FILE" \
+            --source-url "$source_url" \
+            --icon-url "$icon_url"
+
+          python3 scripts/update-sidestore-source.py --source "$worktree/source.json" --check
+
+          cd "$worktree"
+          if git diff --quiet -- source.json && [[ -z "$(git ls-files --others --exclude-standard -- source.json)" ]]; then
+            echo "source.json is already up to date"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source.json
+          git commit -m "chore(ios): update SideStore source.json for ${TAG} [skip ci]"
+          git push origin "HEAD:refs/heads/${SOURCE_BRANCH}"
+
+      - name: Write workflow summary
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_BRANCH: ${{ steps.meta.outputs.source_branch }}
+          RELEASE_URL: ${{ steps.release.outputs.release_url }}
+          DOWNLOAD_URL: ${{ steps.release.outputs.download_url }}
+          VERSION: ${{ steps.build.outputs.version }}
+          BUILD_VERSION: ${{ steps.build.outputs.build_version }}
+          SIZE_BYTES: ${{ steps.build.outputs.size }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+        run: |
+          {
+            echo "### SideStore Release Published"
+            echo ""
+            echo "- **Source URL:** \`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${SOURCE_BRANCH}/source.json\`"
+            echo "- **Release:** [${TAG}](${RELEASE_URL})"
+            echo "- **Version:** \`${VERSION}\` (build \`${BUILD_VERSION}\`)"
+            echo "- **IPA:** [${DOWNLOAD_URL}](${DOWNLOAD_URL})"
+            echo "- **Size:** \`${SIZE_BYTES}\` bytes"
+            echo "- **SHA-256:** \`${SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

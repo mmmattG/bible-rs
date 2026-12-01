@@ -1,0 +1,32 @@
+{
+  "name": "Bible (mmmattG)",
+  "subtitle": "Fast, offline Bible reader for iPhone and iPad",
+  "description": "SideStore source for mmmattG's fork of bible-rs, built and distributed via GitHub Releases.",
+  "iconURL": "https://raw.githubusercontent.com/mmmattG/bible-rs/main/apps/ios/Bible/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+  "website": "https://github.com/mmmattG/bible-rs",
+  "tintColor": "#2D4A9E",
+  "identifier": "dev.bible-rs.mmmattg.source",
+  "sourceURL": "https://raw.githubusercontent.com/mmmattG/bible-rs/main/source.json",
+  "featuredApps": [
+    "dev.bible-rs.ios"
+  ],
+  "apps": [
+    {
+      "name": "Bible",
+      "bundleIdentifier": "dev.bible-rs.ios",
+      "developerName": "mmmattG",
+      "category": "books",
+      "subtitle": "Seven translations, built in",
+      "localizedDescription": "Bible is the Bible and nothing else, typeset to be read. It opens where you left off and finds any word in the whole Bible as you type.\n\nREAD\n• Set in Literata, a serif made for long reading, with poetry in its lines and the words of Jesus in red.\n• Scroll from Genesis to Revelation without page breaks or waiting.\n• Jump anywhere by typing a reference such as \"jn 3:16\" or \"ps 23\", or pick a book and chapter.\n• Light, sepia and dark themes. The text follows your device's text size, and you can make it larger or smaller.\n\nSEARCH\n• Results appear as you type, with the matching words highlighted.\n• Search the whole Bible, the Old or New Testament, or the book you're reading.\n• Misspell a word and Bible suggests the one you meant.\n\nSTUDY\n• Highlight verses in six colours, add notes and bookmarks, and find them all in Study.\n• Copy or share a verse with its reference.\n• Export your notes and highlights as Markdown or JSON.\n• Sync your Study Library via any folder chosen in Files (iCloud entitlement is omitted for personal Apple ID sideloading).\n\nSEVEN TRANSLATIONS, BUILT IN\nKing James Version, World English Bible, Berean Standard Bible, American Standard Version, Young's Literal Translation, Darby and Webster. All are in the public domain and work offline.",
+      "iconURL": "https://raw.githubusercontent.com/mmmattG/bible-rs/main/apps/ios/Bible/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "#2D4A9E",
+      "minOSVersion": "17.0",
+      "versions": [],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": []
+}
