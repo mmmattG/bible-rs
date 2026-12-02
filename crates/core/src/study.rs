@@ -31,7 +31,7 @@ pub use crate::highlight::{Highlight, TextSpan};
 use crate::memory::{Grade, Memorised, MemoryOrder, Progress, Review, Schedule};
 use crate::sync::{
     self, BookmarkChange, HighlightPart, HighlightsChange, Hlc, MemoryChange, MemoryReviewChange, NoteChange,
-    NotePick, NoteVersion, Pick, PlanChange, PlanReadChange, VerseKey, is_false, is_zero_u8, lww,
+    NotePick, NoteVersion, Pick, PlanChange, PlanReadChange, VerseKey, default_true, is_zero_u8, lww,
 };
 pub use crate::sync::{Changes, MergeMode, MergeReport, NoteConflict, Stamp};
 
@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS memory_reviews(
     last_verse INTEGER NOT NULL DEFAULT 0, translation TEXT NOT NULL DEFAULT '',
     updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
-    hints INTEGER NOT NULL DEFAULT 0, passage_id TEXT NOT NULL DEFAULT '',
+    hints INTEGER NOT NULL DEFAULT 1, passage_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(book, chapter, verse, id));
 CREATE TABLE IF NOT EXISTS conflicts(
     book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL,
@@ -538,7 +538,7 @@ fn ensure_memory_sync(conn: &Connection, device: &str) -> Result<()> {
     add("memory_reviews", "id", "TEXT NOT NULL DEFAULT ''")?;
     add("memory_reviews", "last_verse", "INTEGER NOT NULL DEFAULT 0")?;
     add("memory_reviews", "translation", "TEXT NOT NULL DEFAULT ''")?;
-    add("memory_reviews", "hints", "INTEGER NOT NULL DEFAULT 0")?;
+    add("memory_reviews", "hints", "INTEGER NOT NULL DEFAULT 1")?;
     add("memory", "instance_id", "TEXT NOT NULL DEFAULT ''")?;
     add("memory", "last_chapter", "INTEGER NOT NULL DEFAULT 0")?;
     add("memory_reviews", "passage_id", "TEXT NOT NULL DEFAULT ''")?;
@@ -558,7 +558,7 @@ fn ensure_memory_sync(conn: &Connection, device: &str) -> Result<()> {
                 last_verse INTEGER NOT NULL DEFAULT 0, translation TEXT NOT NULL DEFAULT '',
                 updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
                 deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
-                hints INTEGER NOT NULL DEFAULT 0, passage_id TEXT NOT NULL DEFAULT '',
+                hints INTEGER NOT NULL DEFAULT 1, passage_id TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(book, chapter, verse, id));
              INSERT INTO memory_reviews_v2(book, chapter, verse, at, grade, id, last_verse, translation, updated_ms, device, deleted, seq, hints, passage_id)
              SELECT book, chapter, verse, at, grade,
@@ -3287,7 +3287,7 @@ struct ExportMemorised {
 struct ExportReview {
     at: String,
     grade: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default = "default_true")]
     hints: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
@@ -3777,18 +3777,19 @@ mod tests {
         assert_eq!((reopened.schedule, reopened.progress), (saved.schedule, saved.progress));
 
         let backup = s.export_json_with("BSB", |_| None, Include::EVERYTHING).unwrap();
-        assert_eq!(backup.matches("\"hints\": true").count(), 1, "only hinted recalls say so");
+        assert_eq!(backup.matches("\"hints\": true").count(), 1, "hinted recalls say so");
+        assert_eq!(backup.matches("\"hints\": false").count(), 1, "unhinted recalls say so too");
         let mut restored = StudyStore::open_in_memory().unwrap();
         restored.import_json(&backup).unwrap();
         assert_eq!(restored.reviews(v(16)), log, "and a backup");
         assert_eq!(restored.memorised_at(v(16)).unwrap().progress, saved.progress);
 
-        // A backup from before hints reads as recalls without them.
-        let older = backup.replace("\"hints\": true,", "");
+        // A backup from before hints reads as recalls with first-letter hints (the default).
+        let older = backup.replace("\"hints\": true,", "").replace("\"hints\": false,", "");
         assert!(!older.contains("hints"));
         let mut restored = StudyStore::open_in_memory().unwrap();
         restored.import_json(&older).unwrap();
-        assert!(restored.reviews(v(16)).iter().all(|r| !r.hints));
+        assert!(restored.reviews(v(16)).iter().all(|r| r.hints));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5181,12 +5182,17 @@ mod sync_tests {
         assert_eq!((ma.schedule, ma.progress), replay(ma.created, &a.reviews(v(16))));
         assert!(!ma.progress.hints);
 
-        // A file from before hints decodes as recalls without them, and false isn't written.
+        // Both true and false are written explicitly, and a file from before hints decodes as
+        // recalls with first-letter hints (matching the default).
         let changes = a.changes_since(0, false);
         let json = serde_json::to_string(&changes).unwrap();
         assert_eq!(json.matches("\"hints\":true").count(), 1, "{json}");
-        let older: Changes = serde_json::from_str(&json.replace("\"hints\":true,", "")).unwrap();
-        assert!(older.memory_reviews.iter().all(|r| !r.hints));
+        assert_eq!(json.matches("\"hints\":false").count(), 1, "{json}");
+        let roundtrip: Changes = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.memory_reviews.iter().map(|r| r.hints).collect::<Vec<_>>(), [true, false]);
+        let stripped = json.replace("\"hints\":true,", "").replace("\"hints\":false,", "");
+        let older: Changes = serde_json::from_str(&stripped).unwrap();
+        assert!(older.memory_reviews.iter().all(|r| r.hints));
     }
 
     #[test]
@@ -5386,7 +5392,7 @@ mod sync_tests {
         let s = StudyStore::open(&path).unwrap();
         let m = s.memorised_at(v(16)).cloned().unwrap();
         assert_eq!((m.first, m.last, m.translation.as_str(), m.schedule.reps), (v(16), v(17), "kjv", 1));
-        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good, hints: false }]);
+        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good, hints: true }]);
         let c = s.changes_since(0, false);
         assert_eq!(c.memory.len(), 1);
         assert!(!c.memory[0].deleted);
@@ -5398,9 +5404,9 @@ mod sync_tests {
     }
 
     #[test]
-    fn recalls_logged_before_hints_open_without_them() {
+    fn recalls_logged_before_hints_open_with_them() {
         let dir = std::env::temp_dir().join(format!(
-            "bible-memory-no-hints-{}-{}",
+            "bible-memory-legacy-hints-{}-{}",
             std::process::id(),
             crate::sync::new_device_id()
         ));
@@ -5423,12 +5429,12 @@ mod sync_tests {
             .unwrap();
         }
         let mut s = StudyStore::open(&path).unwrap();
-        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good, hints: false }]);
+        assert_eq!(s.reviews(v(16)), [Review { at: 150, grade: Grade::Good, hints: true }]);
         s.memorise(v(18), v(18), "kjv").unwrap();
-        s.review(v(18), Grade::Good, true, 200).unwrap();
+        s.review(v(18), Grade::Good, false, 200).unwrap();
         drop(s);
         let s = StudyStore::open(&path).unwrap();
-        assert!(s.reviews(v(18))[0].hints);
+        assert!(!s.reviews(v(18))[0].hints);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

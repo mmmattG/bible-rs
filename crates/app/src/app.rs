@@ -69,6 +69,9 @@ pub struct Settings {
     pub book_grouping: BookGrouping,
     /// Data → Study Library (beta): the folder the study syncs with, if any.
     pub study_library: Option<String>,
+    /// Reading → Memory: whether new passages start recall with first-letter hints.
+    #[serde(default = "yes")]
+    pub recall_hints: bool,
 }
 
 fn yes() -> bool {
@@ -106,6 +109,7 @@ impl Default for Settings {
             pinned_books: Vec::new(),
             book_grouping: BookGrouping::Testament,
             study_library: None,
+            recall_hints: true,
         }
     }
 }
@@ -752,7 +756,7 @@ impl BibleApp {
         self.pages.open(crate::pages::Page::Reader);
         self.reader.set_selection(None);
         let (first, last) = (m.first, m.last);
-        self.reader.recall = Some(crate::reader::recall::Recall::new(m, i));
+        self.reader.recall = Some(crate::reader::recall::Recall::new(m, i, self.settings.recall_hints));
         // A passage running on into the next chapter: as much of it as fits, from its start.
         let end = if last.chapter == first.chapter { last.verse } else { u8::MAX };
         self.reader.jump_centered(first.chapter_idx(), first.verse, end, false);

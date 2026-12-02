@@ -71,8 +71,8 @@ pub struct Recall {
 }
 
 impl Recall {
-    pub fn new(passage: Memorised, index: usize) -> Self {
-        let letters = passage.progress.hints;
+    pub fn new(passage: Memorised, index: usize, default_hints: bool) -> Self {
+        let letters = if passage.progress.reviews == 0 { default_hints } else { passage.progress.hints };
         Self {
             passage,
             index,

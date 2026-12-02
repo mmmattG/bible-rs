@@ -415,8 +415,8 @@ pub struct MemoryReviewChange {
     pub at: i64,
     /// "Again", "Hard", "Good" or "Easy".
     pub grade: String,
-    /// Whether it showed first letters as hints (absent in older files: no).
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Whether it showed first letters as hints (absent in older files: yes, matching the default).
+    #[serde(default = "default_true")]
     pub hints: bool,
     /// Stable identity of this recall, so two devices grading the same way in the same second
     /// both keep their log entries.
@@ -538,6 +538,10 @@ pub struct NoteConflict {
 
 pub(crate) fn is_false(b: &bool) -> bool {
     !*b
+}
+
+pub(crate) fn default_true() -> bool {
+    true
 }
 
 fn is_zero(n: &i64) -> bool {
