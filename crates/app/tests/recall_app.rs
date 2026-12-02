@@ -613,4 +613,21 @@ fn passages_across_chapters(h: &mut Harness<'_, BibleApp>) {
     assert!(text_at(h, "Not all of it is in this translation").is_some() && text_at(h, "Skip").is_some());
     key(h, Key::Escape);
     assert_eq!((recalling(h), h.state().pages.page), (None, Page::Memory));
+
+    // Default recall hints setting applies to unreviewed passages, while reviewed passages keep
+    // what they last used.
+    h.state_mut().settings.translation = "kjv".into();
+    assert!(h.state().settings.recall_hints, "first letters by default");
+    h.state_mut().settings.recall_hints = false;
+    h.run_steps(4);
+    click_text(h, "Luke 17:35–18:2");
+    assert!(!h.state().reader.recall.as_ref().unwrap().letters, "unreviewed follows setting");
+    key(h, Key::Escape);
+    // Grade Genesis 1:30–2:2 once with hints, then verify it keeps hints even with setting off.
+    h.state_mut().study.review(first, Grade::Good, true, bible_core::study::now()).unwrap();
+    h.run_steps(4);
+    click_text(h, "Genesis 1:30–2:2");
+    assert!(h.state().reader.recall.as_ref().unwrap().letters, "reviewed keeps its last hints");
+    key(h, Key::Escape);
+    h.state_mut().settings.recall_hints = true;
 }

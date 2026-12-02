@@ -1874,6 +1874,31 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mu
     typo.red_letters = red;
     ui.add_space(24.0);
 
+    // Memory.
+    group_title(ui, p, "Memory");
+    rows_card(ui, p, &[48.0], |ui, _, r| {
+        let right = pos2(r.right() - 16.0, r.center().y);
+        row_label(
+            ui,
+            p,
+            r,
+            "Default recall hints",
+            Some("New passages start with this; recalled passages keep what you last used"),
+        );
+        let selected = usize::from(!settings.recall_hints);
+        if let Some(k) = widgets::segmented_fit(
+            ui,
+            p,
+            right,
+            ui.scope_id().with("recall-hints"),
+            &["First letters", "No hints"],
+            selected,
+        ) {
+            settings.recall_hints = k == 0;
+        }
+    });
+    ui.add_space(24.0);
+
     // Footer: the fonts' licence, and a reset.
     let (r, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
     ui.painter().text(
@@ -1888,6 +1913,7 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mu
     let b = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, 32.0));
     if widgets::secondary_button(ui, p, b, label, ui.scope_id().with("reset")).clicked() {
         *typo = Typography::default();
+        settings.recall_hints = true;
     }
 }
 

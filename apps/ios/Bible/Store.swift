@@ -17,6 +17,8 @@ struct ReaderSettings: Codable, Equatable {
     var wholeWords = false
     var bookLayout = BookLayout.allBooks
     var memoryOrder = MemorySort.priority
+    /// Default hint mode for passages that haven't been recalled yet (recalled passages keep what they last used).
+    var recallHints = true
     /// Study Library (beta): sync notes, highlights, bookmarks and plans through this app's
     /// iCloud Drive folder, or a folder chosen in Files. Off until the reader turns it on.
     var studyLibrary = false
@@ -44,6 +46,7 @@ struct ReaderSettings: Codable, Equatable {
         wholeWords = value(.wholeWords, d.wholeWords)
         bookLayout = value(.bookLayout, d.bookLayout)
         memoryOrder = value(.memoryOrder, d.memoryOrder)
+        recallHints = value(.recallHints, d.recallHints)
         studyLibrary = value(.studyLibrary, d.studyLibrary)
     }
 }
@@ -861,11 +864,13 @@ final class Store {
         }
     }
 
-    /// Recalls `queue[index]`, in the translation being read, with hints as it last had them.
+    /// Recalls `queue[index]`, in the translation being read, with hints as it last had them
+    /// (or `settings.recallHints` before its first recall).
     private func run(
         _ queue: [MemorisedPassage], index: Int = 0, returnToMemory: Bool, single: Bool
     ) -> RecallRun {
-        let hints = queue[index].defaultHints
+        let passage = queue[index]
+        let hints = passage.mastery == nil ? settings.recallHints : passage.defaultHints
         var run = RecallRun(queue: queue, index: index, hints: hints, returnToMemory: returnToMemory, single: single)
         // Only all of it: a grade from part of the passage would schedule the whole.
         run.whole = bible.hasPassage(translation: settings.translation, passage: run.passage)

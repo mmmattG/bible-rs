@@ -58,6 +58,18 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker("Default recall hints", selection: $store.settings.recallHints) {
+                        Text("First letters").tag(true)
+                        Text("No hints").tag(false)
+                    }
+                    .accessibilityIdentifier("settings-default-recall-hints")
+                } header: {
+                    Text("Memory")
+                } footer: {
+                    Text("New passages start with this. Once recalled, each passage remembers what you last used.")
+                }
+
+                Section {
                     NavigationLink {
                         OnlineTranslationsView()
                     } label: {

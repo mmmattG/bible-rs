@@ -211,7 +211,9 @@ verses, like a highlight, rather than a separate flashcard app inside this one.
   a book's Practise button in Bible order) queues only the Suggested passages in the active order.
 - **Mastery ring, fluency colour, and per-passage hints.** Each row shows a logarithmic 1-year
   stability ring (0.5–365 days, dashed when new), coloured by recent fluency (effortful/hinted,
-  clean, fluent). Each passage remembers its own last-used hint mode (starting on First letters):
+  clean, fluent). New passages start with the reader's default recall hints setting (First letters
+  by default, configurable in Settings), and once recalled each passage remembers its own last-used
+  hint mode:
   while practised with first letters, effective stability takes half-credit on the log scale
   (`√S` above 1 day), and switching to No hints seeds the unhinted schedule from that same `√S`
   at moderate difficulty so the ring never drops and the passage keeps a real head start. Turning
@@ -225,8 +227,8 @@ verses, like a highlight, rather than a separate flashcard app inside this one.
   passage and its schedule, and `memory_reviews` logs every recall (`at`, `grade`, and `hints`),
   only ever added to. The log deterministically replays the schedule, mastery, fluency, and default
   hint mode, so a new scheduler or weights fitted to a reader's own recalls needs no lossy
-  migration. Backups (and exports that include history) carry both, defaulting omitted `hints` to
-  `false` for older files.
+  migration. Backups (and exports that include history) carry both, writing `hints` explicitly and
+  defaulting omitted `hints` to `true` (First letters) for older files.
 - **Sync** uses the same stamps and tombstones as highlights, notes, bookmarks and plans, so a
   passage memorised or recalled on one device reaches the others through a Study Library folder.
   The recall log is the source of the schedule after a merge: if two devices review the same
