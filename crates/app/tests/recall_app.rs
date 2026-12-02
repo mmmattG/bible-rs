@@ -178,6 +178,22 @@ fn reveal(h: &mut Harness<'_, BibleApp>) {
     assert!(h.state().reader.recall.as_ref().expect("recalling").done());
 }
 
+/// Opens the context menu at `at` with a right-click.
+fn right_click(h: &mut Harness<'_, BibleApp>, at: Pos2) {
+    h.event(Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.run_steps(10);
+}
+
 fn recalling(h: &Harness<'_, BibleApp>) -> Option<VerseRef> {
     h.state().reader.recall.as_ref().map(|r| r.passage.first)
 }
@@ -531,6 +547,7 @@ fn a_memorised_verse_is_recalled_in_place() {
     assert!(h.state().study.memorised_at(romans).is_none());
 
     passages_across_chapters(&mut h);
+    snoozing(&mut h);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -630,4 +647,66 @@ fn passages_across_chapters(h: &mut Harness<'_, BibleApp>) {
     assert!(h.state().reader.recall.as_ref().unwrap().letters, "reviewed keeps its last hints");
     key(h, Key::Escape);
     h.state_mut().settings.recall_hints = true;
+}
+
+/// A row's context menu snoozes its passage out of Suggested, to a Snoozed group last, with no
+/// date; Practise passes it by, Unsnooze brings it back, and recalling it ends a snooze.
+fn snoozing(h: &mut Harness<'_, BibleApp>) {
+    let luke = VerseRef::new(BookId(41), 17, 35);
+    let reference = "Luke 17:35–18:2";
+    let y = |h: &Harness<'_, BibleApp>, label: &str| text_at(h, label).unwrap_or_else(|| panic!("{label}")).y;
+    let snoozed = |h: &Harness<'_, BibleApp>| {
+        h.state().study.memorised_at(luke).unwrap().is_snoozed(bible_core::study::now())
+    };
+    assert_eq!(h.state().pages.page, Page::Memory);
+    assert!(text_at(h, "SNOOZED").is_none(), "no Snoozed group while nothing is");
+    assert!(y(h, "SUGGESTED") < y(h, reference), "new, so suggested");
+    assert!(text_at(h, "Snooze").is_none(), "nothing on a row at rest says Snooze");
+
+    let row = text_at(h, reference).unwrap();
+    right_click(h, row);
+    assert!(text_at(h, "Unsnooze").is_none());
+    click_text(h, "Snooze");
+    let week = text_at(h, "1 week").expect("the Snooze submenu");
+    click(h, week);
+    h.run_steps(2);
+    assert!(text_at(h, &format!("Snoozed {reference} for 1 week")).is_some(), "a toast says so");
+    assert!(snoozed(h));
+    h.run_steps(4);
+    assert!(y(h, "SNOOZED") < y(h, reference), "in the Snoozed group");
+    let last_group = ["SUGGESTED", "STEADY"].iter().filter_map(|g| text_at(h, g)).map(|p| p.y);
+    assert!(last_group.into_iter().all(|g| g < y(h, "SNOOZED")), "Snoozed comes last");
+    assert!(h.query_by_label(&format!("{reference}, Snoozed, New")).is_some());
+    assert!(!shows_counts(h));
+    let now = bible_core::study::now();
+    let study = &h.state().study;
+    let queue = bible_rs::pages::memory::practice(
+        study.memorised_by(bible_core::memory::MemoryOrder::Priority, now),
+        now,
+    );
+    assert!(!queue.is_empty() && queue.iter().all(|m| m.first != luke), "Practise passes it by");
+    let only_luke = vec![study.memorised_at(luke).unwrap()];
+    assert_eq!(bible_rs::pages::memory::practice(only_luke, now).len(), 1, "unless it's all there is");
+
+    // Unsnooze brings it back.
+    let row = text_at(h, reference).unwrap();
+    right_click(h, row);
+    click_text(h, "Unsnooze");
+    assert!(!snoozed(h));
+    assert!(text_at(h, "SNOOZED").is_none());
+    assert!(y(h, "SUGGESTED") < y(h, reference));
+
+    // Recalled from its row while snoozed, its grade ends the snooze.
+    let row = text_at(h, reference).unwrap();
+    right_click(h, row);
+    click_text(h, "Snooze");
+    click_text(h, "1 day");
+    assert!(snoozed(h));
+    click_text(h, reference);
+    assert_eq!(recalling(h), Some(luke));
+    reveal(h);
+    key(h, Key::Enter);
+    assert_eq!((recalling(h), h.state().pages.page), (None, Page::Memory));
+    assert!(!snoozed(h), "a recall ends the snooze");
+    assert!(text_at(h, "SNOOZED").is_none());
 }

@@ -1,7 +1,8 @@
 //! Study › Memory: every passage being memorised, by reference only so the list never gives one
-//! away. Suggested passages lead and the rest stay steady; nothing is counted or dated. A row
-//! recalls its passage, and Practise recalls the suggested ones in turn: of those the page shows,
-//! so a filter or a book's own Practise queues just what is on screen.
+//! away. Suggested passages lead and the rest stay steady, with any snoozed (from a row's context
+//! menu) last; nothing is counted or dated. A row recalls its passage, and Practise recalls the
+//! suggested ones in turn: of those the page shows, so a filter or a book's own Practise queues
+//! just what is on screen.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -19,6 +20,18 @@ use crate::widgets::{self, Button, Kind};
 const ROW: f32 = 44.0;
 /// The mastery ring's diameter.
 const RING: f32 = 18.0;
+/// How long a passage can be snoozed for, in days.
+pub const SNOOZE_DAYS: [u32; 4] = [1, 3, 7, 30];
+
+/// "1 day", "3 days", "1 week" or "1 month".
+pub fn snooze_length(days: u32) -> String {
+    match days {
+        1 => "1 day".into(),
+        7 => "1 week".into(),
+        30 => "1 month".into(),
+        n => format!("{n} days"),
+    }
+}
 
 #[derive(Default)]
 pub struct State {
@@ -111,14 +124,18 @@ impl State {
                 y += 32.0;
                 for m in book {
                     let label = m.chapter_and_verses();
-                    let row = Row { m, label: &label, lead: m.is_suggested(now) };
+                    let row = Row { m, label: &label, lead: m.is_suggested(now), snoozed: m.is_snoozed(now) };
                     y = passage_row(ui, &painter, p, theme, content, y, row, actions);
                 }
             }
         } else {
+            let (snoozed, awake): (Vec<&Memorised>, Vec<&Memorised>) =
+                rows.into_iter().partition(|m| m.is_snoozed(now));
             let (suggested, steady): (Vec<&Memorised>, Vec<&Memorised>) =
-                rows.into_iter().partition(|m| m.is_suggested(now));
-            for (name, section, lead) in [("Suggested", suggested, true), ("Steady", steady, false)] {
+                awake.into_iter().partition(|m| m.is_suggested(now));
+            let sections =
+                [("Suggested", suggested, true), ("Steady", steady, false), ("Snoozed", snoozed, false)];
+            for (name, section, lead) in sections {
                 if section.is_empty() {
                     continue;
                 }
@@ -126,7 +143,7 @@ impl State {
                 y += 32.0;
                 for m in section {
                     let label = m.reference();
-                    let row = Row { m, label: &label, lead };
+                    let row = Row { m, label: &label, lead, snoozed: m.is_snoozed(now) };
                     y = passage_row(ui, &painter, p, theme, content, y, row, actions);
                 }
             }
@@ -143,26 +160,29 @@ fn practise_button(passages: &[&Memorised], now: i64) -> (&'static str, Vec<Vers
     (label, queue)
 }
 
-/// The passages to practise of `passages`, in their order: the suggested ones, or all of them if
-/// none are.
+/// The passages to practise of `passages`, in their order: the suggested ones; if none are, the
+/// ones not snoozed; and if every one is, all of them.
 pub fn practice(passages: Vec<&Memorised>, now: i64) -> Vec<&Memorised> {
     if passages.iter().any(|m| m.is_suggested(now)) {
         passages.into_iter().filter(|m| m.is_suggested(now)).collect()
+    } else if passages.iter().any(|m| !m.is_snoozed(now)) {
+        passages.into_iter().filter(|m| !m.is_snoozed(now)).collect()
     } else {
         passages
     }
 }
 
 /// A passage's row: its label (the reference, or chapter and verses under its book's heading),
-/// and whether it is suggested, in full contrast, rather than steady and muted.
+/// whether it is suggested, in full contrast, rather than steady and muted, and whether snoozed.
 struct Row<'a> {
     m: &'a Memorised,
     label: &'a str,
     lead: bool,
+    snoozed: bool,
 }
 
 /// One passage: its reference and mastery ring, recalled on a click, with remove on hover or in
-/// its context menu. Returns the row's bottom.
+/// its context menu, which also snoozes it. Returns the row's bottom.
 #[allow(clippy::too_many_arguments)]
 fn passage_row(
     ui: &mut Ui,
@@ -171,13 +191,13 @@ fn passage_row(
     theme: Theme,
     content: Rect,
     y: f32,
-    Row { m, label, lead }: Row<'_>,
+    Row { m, label, lead, snoozed }: Row<'_>,
     actions: &mut Vec<Action>,
 ) -> f32 {
     let (left, right) = (content.left(), content.right());
     let row = Rect::from_min_size(pos2(left, y), vec2(right - left, ROW));
     let resp = ui.interact(row, ui.scope_id().with(("memory", m.first.key())), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible_label(m, lead)));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible_label(m, lead, snoozed)));
     let hovered = ui.rect_contains_pointer(row);
     if hovered {
         let fill = if resp.is_pointer_button_down_on() { p.fill_strong } else { p.fill };
@@ -214,6 +234,16 @@ fn passage_row(
         actions.push(Action::RecallPassage(m.first));
     }
     resp.context_menu(|ui| {
+        if snoozed && ui.button("Unsnooze").clicked() {
+            actions.push(Action::UnsnoozePassage(m.first));
+        }
+        ui.menu_button("Snooze", |ui| {
+            for days in SNOOZE_DAYS {
+                if ui.button(snooze_length(days)).clicked() {
+                    actions.push(Action::SnoozePassage(m.first, days));
+                }
+            }
+        });
         if ui.button("Stop memorising").clicked() {
             actions.push(Action::ForgetPassage(m.first));
         }
@@ -222,8 +252,13 @@ fn passage_row(
 }
 
 /// What a screen reader says for a row: the reference and its state, never a number or date.
-fn accessible_label(m: &Memorised, lead: bool) -> String {
-    let mut parts = vec![m.reference(), (if lead { "Suggested" } else { "Steady" }).to_string()];
+fn accessible_label(m: &Memorised, lead: bool, snoozed: bool) -> String {
+    let state = match () {
+        _ if snoozed => "Snoozed",
+        _ if lead => "Suggested",
+        _ => "Steady",
+    };
+    let mut parts = vec![m.reference(), state.to_string()];
     if m.is_relearning() {
         parts.push("Again".into());
     }

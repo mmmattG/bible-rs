@@ -1043,6 +1043,33 @@ impl BibleApp {
                     Err(e) => self.toast(ctx, format!("Couldn't save: {e:#}")),
                 }
             }
+            Action::SnoozePassage(first, days) => {
+                let Some(m) = self.study.memorised_at(first).cloned() else { return };
+                let until = bible_core::study::now() + i64::from(days) * 86_400;
+                match self.study.snooze(m.first, until) {
+                    Ok(_) => self.toast_keyed(
+                        ctx,
+                        format!("snooze {}", m.first),
+                        format!(
+                            "Snoozed {} for {}",
+                            m.reference(),
+                            crate::pages::memory::snooze_length(days)
+                        ),
+                    ),
+                    Err(e) => self.toast(ctx, format!("Couldn't save: {e:#}")),
+                }
+            }
+            Action::UnsnoozePassage(first) => {
+                let Some(m) = self.study.memorised_at(first).cloned() else { return };
+                match self.study.unsnooze(m.first) {
+                    Ok(_) => self.toast_keyed(
+                        ctx,
+                        format!("snooze {}", m.first),
+                        format!("Unsnoozed {}", m.reference()),
+                    ),
+                    Err(e) => self.toast(ctx, format!("Couldn't save: {e:#}")),
+                }
+            }
             Action::Recall(step) => {
                 if let Some(r) = &mut self.reader.recall {
                     r.step(step);

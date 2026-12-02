@@ -300,6 +300,58 @@ final class BibleUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 3), "Back returns to Memory")
     }
 
+    func testSnoozeTakesAPassageOutOfSuggestedUntilUnsnoozed() {
+        memorise("John 1:1")
+        memorise("John 1:3")
+        openMemory()
+        let first = app.buttons["memory-John 1:1"]
+        let third = app.buttons["memory-John 1:3"]
+        XCTAssertTrue(third.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Snooze"].exists, "nothing on a row at rest")
+        XCTAssertFalse(app.staticTexts["Snoozed"].exists, "no Snoozed section while nothing is")
+
+        third.swipeLeft()
+        let snooze = app.buttons["Snooze"]
+        XCTAssertTrue(snooze.waitForExistence(timeout: 3), "tucked in the swipe actions")
+        snooze.tap()
+        let week = app.buttons["1 week"]
+        XCTAssertTrue(week.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["3 days"].exists && app.buttons["1 month"].exists)
+        week.tap()
+        XCTAssertTrue(app.staticTexts["Snoozed"].waitForExistence(timeout: 3))
+        expectValue(third, "Snoozed, New")
+        XCTAssertEqual(first.value as? String, "Suggested, New")
+        XCTAssertLessThan(first.frame.minY, third.frame.minY, "snoozed goes last")
+        for text in ["week", "day", "until"] {
+            let list = app.collectionViews.firstMatch
+            let shown = list.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", text)).firstMatch
+            XCTAssertFalse(shown.exists, "no \(text) on the list")
+        }
+
+        // Practise passes it by.
+        app.buttons["practise"].tap()
+        XCTAssertTrue(app.staticTexts["John 1:1"].waitForExistence(timeout: 3))
+        revealRecall()
+        let good = app.buttons["grade-Good"]
+        XCTAssertTrue(good.waitForExistence(timeout: 3))
+        good.tap()
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 3), "John 1:3 stayed snoozed")
+        expectValue(third, "Snoozed, New")
+
+        // Its context menu unsnoozes it.
+        third.press(forDuration: 1.0)
+        let unsnooze = app.buttons["Unsnooze"]
+        XCTAssertTrue(unsnooze.waitForExistence(timeout: 3))
+        unsnooze.tap()
+        expectValue(third, "Suggested, New")
+        XCTAssertFalse(app.staticTexts["Snoozed"].exists)
+    }
+
+    private func expectValue(_ element: XCUIElement, _ value: String, file: StaticString = #filePath, line: UInt = #line) {
+        let shown = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [shown], timeout: 3), .completed, "saw \(element.value ?? "nothing")", file: file, line: line)
+    }
+
     func testRecallHintsBelongToThePassageAndCountOnceShown() {
         memorise("John 1:1")
         openMemory()

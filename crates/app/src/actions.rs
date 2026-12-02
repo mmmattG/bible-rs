@@ -60,6 +60,10 @@ pub enum Action {
     RecallPassage(VerseRef),
     /// Stop memorising the passage starting at this verse, forgetting its recalls.
     ForgetPassage(VerseRef),
+    /// Keep the memorised passage starting at this verse out of the suggestions for some days.
+    SnoozePassage(VerseRef, u32),
+    /// Let the memorised passage starting at this verse be suggested again.
+    UnsnoozePassage(VerseRef),
     /// Reveal more or less of the passage being recalled.
     Recall(crate::reader::recall::Step),
     /// Grade the recall (`None`: Good) and go on to the next passage.

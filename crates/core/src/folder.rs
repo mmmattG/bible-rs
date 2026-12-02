@@ -785,6 +785,28 @@ mod tests {
     }
 
     #[test]
+    fn a_snooze_shares_through_the_folder() {
+        let dir = TempDir::new("share-snooze");
+        let lib = FolderLibrary::open(&dir.0).unwrap();
+        let (mut a, clock_a) = device(T0);
+        let (mut b, clock_b) = device(T0 + 5);
+        let until = T0 / 1000 + 86_400;
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        lib.sync(&mut a).unwrap();
+        lib.sync(&mut b).unwrap();
+        later(&clock_a, 1000);
+        a.snooze(v(16), until).unwrap();
+        lib.sync(&mut a).unwrap();
+        lib.sync(&mut b).unwrap();
+        assert_eq!(b.memorised_at(v(16)).unwrap().snoozed_until, Some(until));
+        later(&clock_b, 2000);
+        b.unsnooze(v(16)).unwrap();
+        lib.sync(&mut b).unwrap();
+        lib.sync(&mut a).unwrap();
+        assert_eq!(a.memorised_at(v(16)).unwrap().snoozed_until, None);
+    }
+
+    #[test]
     fn a_note_edited_on_both_keeps_a_conflict_copy_on_both() {
         let dir = TempDir::new("conflict");
         let lib = FolderLibrary::open(&dir.0).unwrap();

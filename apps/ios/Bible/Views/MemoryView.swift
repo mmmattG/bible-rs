@@ -27,6 +27,22 @@ enum MemorySort: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// How long a passage can be snoozed for, in days.
+enum SnoozeLength: UInt32, CaseIterable, Identifiable {
+    case day = 1, threeDays = 3, week = 7, month = 30
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .day: "1 day"
+        case .threeDays: "3 days"
+        case .week: "1 week"
+        case .month: "1 month"
+        }
+    }
+}
+
 extension MemoryFluency {
     var label: String {
         switch self {
@@ -46,9 +62,9 @@ extension MemorisedPassage {
         return nil
     }
 
-    /// For VoiceOver: "Suggested, Again, Effortful" or "Steady, Fluent".
+    /// For VoiceOver: "Suggested, Again, Effortful", "Steady, Fluent" or "Snoozed, Clean".
     var accessibilityState: String {
-        var parts = [suggested ? "Suggested" : "Steady"]
+        var parts = [snoozed ? "Snoozed" : suggested ? "Suggested" : "Steady"]
         if relearning { parts.append("Again") }
         parts.append(fluency.label)
         return parts.joined(separator: ", ")
@@ -56,12 +72,15 @@ extension MemorisedPassage {
 }
 
 /// The memorised passages, listed by reference alone so the list never gives a passage away.
-/// Suggested passages stand out; the rest are quieter but can be practised any time.
+/// Suggested passages stand out; the rest are quieter but can be practised any time. A passage
+/// can be snoozed out of the way from its context menu or swipe actions.
 struct MemoryView: View {
     @Environment(Store.self) private var store
     @Environment(\.scenePhase) private var scenePhase
     let theme: Theme
     @State private var passages: [MemorisedPassage] = []
+    /// The passage whose swipe action is asking how long to snooze it.
+    @State private var snoozing: MemorisedPassage?
 
     var body: some View {
         @Bindable var store = store
@@ -74,6 +93,17 @@ struct MemoryView: View {
             }
         }
         .listStyle(.plain)
+        .confirmationDialog(
+            "Snooze \(snoozing?.reference ?? "")",
+            isPresented: Binding(get: { snoozing != nil }, set: { if !$0 { snoozing = nil } }),
+            titleVisibility: .visible,
+            presenting: snoozing
+        ) { passage in
+            ForEach(SnoozeLength.allCases) { length in
+                Button(length.label) { store.snooze(passage, for: length) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
         .overlay {
             if passages.isEmpty {
                 ContentUnavailableView(
@@ -119,7 +149,8 @@ struct MemoryView: View {
     @ViewBuilder
     private var priorityList: some View {
         let suggested = passages.filter(\.suggested)
-        let steady = passages.filter { !$0.suggested }
+        let steady = passages.filter { !$0.suggested && !$0.snoozed }
+        let snoozed = passages.filter(\.snoozed)
         if !suggested.isEmpty {
             Section("Suggested") {
                 ForEach(suggested, id: \.first) { passage in
@@ -130,6 +161,13 @@ struct MemoryView: View {
         if !steady.isEmpty {
             Section("Steady") {
                 ForEach(steady, id: \.first) { passage in
+                    row(passage, label: passage.reference)
+                }
+            }
+        }
+        if !snoozed.isEmpty {
+            Section("Snoozed") {
+                ForEach(snoozed, id: \.first) { passage in
                     row(passage, label: passage.reference)
                 }
             }
@@ -200,11 +238,39 @@ struct MemoryView: View {
         .accessibilityHint("Recalls this passage")
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("memory-\(passage.reference)")
+        .contextMenu {
+            if passage.snoozed {
+                Button("Unsnooze", systemImage: "sun.max") { store.unsnooze(passage) }
+            }
+            Menu("Snooze", systemImage: "moon.zzz") {
+                ForEach(SnoozeLength.allCases) { length in
+                    Button(length.label) { store.snooze(passage, for: length) }
+                }
+            }
+            Button("Stop Memorising", systemImage: "trash", role: .destructive) {
+                store.stopMemorising(passage)
+            }
+        }
         .swipeActions {
             Button(role: .destructive) {
                 store.stopMemorising(passage)
             } label: {
                 Label("Stop Memorising", systemImage: "trash")
+            }
+            if passage.snoozed {
+                Button {
+                    store.unsnooze(passage)
+                } label: {
+                    Label("Unsnooze", systemImage: "sun.max")
+                }
+                .tint(.gray)
+            } else {
+                Button {
+                    snoozing = passage
+                } label: {
+                    Label("Snooze", systemImage: "moon.zzz")
+                }
+                .tint(.gray)
             }
         }
     }
