@@ -23,6 +23,16 @@
       "minOSVersion": "17.0",
       "versions": [
         {
+          "version": "0.2.223",
+          "date": "2026-12-02T04:45:57Z",
+          "localizedDescription": "Changes since ios-v0.2.218-b218:\n\n• Snooze memorised passages out of Suggested from row menus (2b6d1c3)\n• Default legacy recall hints to first letters and add default hints setting (12530bd)\n• chore(ios): update SideStore source.json for ios-v0.2.218-b218 [skip ci] (e019940)",
+          "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.223-b223/Bible-0.2.223-b223-unsigned.ipa",
+          "size": 12346667,
+          "minOSVersion": "17.0",
+          "buildVersion": "223",
+          "sha256": "6317c63ba7a57f674c556f0b052755e473e9fab3e734e88f94b30bca2d7475df"
+        },
+        {
           "version": "0.2.218",
           "date": "2026-12-02T03:46:54Z",
           "localizedDescription": "Changes since ios-v0.2.0-b211:\n\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Bump SideStore version per build (0.2.<build>) so in-app updates appear automatically",
@@ -67,11 +77,11 @@
         "entitlements": [],
         "privacy": {}
       },
-      "version": "0.2.218",
-      "versionDate": "2026-12-02T03:46:54Z",
-      "versionDescription": "Changes since ios-v0.2.0-b211:\n\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Bump SideStore version per build (0.2.<build>) so in-app updates appear automatically",
-      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.218-b218/Bible-0.2.218-b218-unsigned.ipa",
-      "size": 12329054
+      "version": "0.2.223",
+      "versionDate": "2026-12-02T04:45:57Z",
+      "versionDescription": "Changes since ios-v0.2.218-b218:\n\n• Snooze memorised passages out of Suggested from row menus (2b6d1c3)\n• Default legacy recall hints to first letters and add default hints setting (12530bd)\n• chore(ios): update SideStore source.json for ios-v0.2.218-b218 [skip ci] (e019940)",
+      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.223-b223/Bible-0.2.223-b223-unsigned.ipa",
+      "size": 12346667
     }
   ],
   "news": []
