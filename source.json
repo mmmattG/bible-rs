@@ -24,6 +24,16 @@
       "versions": [
         {
           "version": "0.2.0",
+          "date": "2026-12-02T03:31:02Z",
+          "localizedDescription": "Changes since ios-v0.2.0-b211:\n\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b211 [skip ci] (5e05ba1)",
+          "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b215/Bible-0.2.0-b215-unsigned.ipa",
+          "size": 12329051,
+          "minOSVersion": "17.0",
+          "buildVersion": "215",
+          "sha256": "01841b6375496a193f98da61f7677ac6e0962dede65b6b5dfcef181600a6b586"
+        },
+        {
+          "version": "0.2.0",
           "date": "2026-12-01T21:58:31Z",
           "localizedDescription": "Changes since ios-v0.2.0-b206:\n\n• Add YouVersion Platform provider and full online Keychain parity on macOS and iOS (aa70c0f)\n• Add user-entered ESV API key support on iOS via Keychain (874c393)\n• Stick to GitHub-hosted runners (defer Blacksmith setup) (448427b)\n• Speed up device-only iOS builds and add opt-in Blacksmith CI runners (1280efc)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b206 [skip ci] (ae1cc7b)",
           "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b211/Bible-0.2.0-b211-unsigned.ipa",
@@ -48,10 +58,10 @@
         "privacy": {}
       },
       "version": "0.2.0",
-      "versionDate": "2026-12-01T21:58:31Z",
-      "versionDescription": "Changes since ios-v0.2.0-b206:\n\n• Add YouVersion Platform provider and full online Keychain parity on macOS and iOS (aa70c0f)\n• Add user-entered ESV API key support on iOS via Keychain (874c393)\n• Stick to GitHub-hosted runners (defer Blacksmith setup) (448427b)\n• Speed up device-only iOS builds and add opt-in Blacksmith CI runners (1280efc)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b206 [skip ci] (ae1cc7b)",
-      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b211/Bible-0.2.0-b211-unsigned.ipa",
-      "size": 12285702
+      "versionDate": "2026-12-02T03:31:02Z",
+      "versionDescription": "Changes since ios-v0.2.0-b211:\n\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b211 [skip ci] (5e05ba1)",
+      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b215/Bible-0.2.0-b215-unsigned.ipa",
+      "size": 12329051
     }
   ],
   "news": []
