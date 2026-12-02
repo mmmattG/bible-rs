@@ -431,6 +431,33 @@ fn memorising_a_passage_across_chapters() {
 }
 
 #[test]
+fn a_snoozed_passage_leaves_the_suggestions_until_unsnoozed_or_recalled() {
+    let (bible, dir) = open("memory-snooze");
+    let v18 = VerseRef { verse: 18, ..JOHN_3_16 };
+    bible.memorise(JOHN_3_16, JOHN_3_16, "kjv".into()).unwrap();
+    bible.memorise(v18, v18, "kjv".into()).unwrap();
+    let m = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(m.suggested && !m.snoozed);
+
+    assert!(bible.snooze(JOHN_3_16, 7).unwrap());
+    assert!(!bible.snooze(VerseRef { verse: 17, ..JOHN_3_16 }, 7).unwrap(), "nothing starts there");
+    let m = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(!m.suggested && m.snoozed);
+    let order = bible.memorised_passages(MemoryOrder::Priority);
+    assert_eq!(order.iter().map(|m| m.first.verse).collect::<Vec<_>>(), [18, 16], "snoozed last");
+
+    assert!(bible.unsnooze(JOHN_3_16).unwrap());
+    assert!(bible.memorised_at(JOHN_3_16).unwrap().suggested);
+
+    bible.snooze(JOHN_3_16, 1).unwrap();
+    let m = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(bible.review_passage(m, RecallGrade::Again, false).unwrap());
+    let m = bible.memorised_at(JOHN_3_16).unwrap();
+    assert!(!m.snoozed && m.suggested, "a recall ends the snooze");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_recall_of_a_replaced_passage_is_not_graded() {
     let (bible, dir) = open("memory-version");
     let v17 = VerseRef { verse: 17, ..JOHN_3_16 };

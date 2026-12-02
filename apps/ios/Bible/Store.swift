@@ -846,10 +846,12 @@ final class Store {
         showRecalled()
     }
 
-    /// Practises the suggested passages in `passages`, or all of them when none are.
+    /// Practises the suggested passages in `passages`; when none are, those not snoozed; and when
+    /// every one is snoozed, all of them.
     func startQueue(_ passages: [MemorisedPassage]) {
         let suggested = passages.filter(\.suggested)
-        let queue = suggested.isEmpty ? passages : suggested
+        let awake = passages.filter { !$0.snoozed }
+        let queue = !suggested.isEmpty ? suggested : !awake.isEmpty ? awake : passages
         guard !queue.isEmpty else {
             show("Select verses, then Memorise")
             return
@@ -861,6 +863,19 @@ final class Store {
     func stopMemorising(_ passage: MemorisedPassage) {
         if study({ try bible.forget(first: passage.first) }) {
             show("Stopped memorising \(passage.reference)")
+        }
+    }
+
+    /// Keeps a passage out of Suggested for a while, or until it is recalled.
+    func snooze(_ passage: MemorisedPassage, for length: SnoozeLength) {
+        if study({ _ = try bible.snooze(first: passage.first, days: length.rawValue) }) {
+            show("Snoozed \(passage.reference) for \(length.label)")
+        }
+    }
+
+    func unsnooze(_ passage: MemorisedPassage) {
+        if study({ _ = try bible.unsnooze(first: passage.first) }) {
+            show("Unsnoozed \(passage.reference)")
         }
     }
 

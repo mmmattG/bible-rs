@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS memory(
     updated_ms INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0,
     instance_id TEXT NOT NULL DEFAULT '', last_chapter INTEGER NOT NULL DEFAULT 0,
+    snoozed_until INTEGER,
     PRIMARY KEY(book, chapter, verse));
 CREATE TABLE IF NOT EXISTS memory_reviews(
     book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL,
@@ -350,6 +351,11 @@ fn review_mismatches(last_verse: u8, translation: &str, passage_id: &str, m: &Me
 fn last_of(first: VerseRef, last_chapter: u8, last_verse: u8) -> VerseRef {
     let chapter = if last_chapter == 0 { first.chapter } else { last_chapter };
     VerseRef::new(first.book, chapter, last_verse)
+}
+
+/// A stored snooze: none when unset or not a time.
+fn snoozed(until: Option<i64>) -> Option<i64> {
+    until.filter(|&t| t > 0)
 }
 
 /// The chapter a passage ends in when it isn't the one it starts in; 0 otherwise.
@@ -541,6 +547,7 @@ fn ensure_memory_sync(conn: &Connection, device: &str) -> Result<()> {
     add("memory_reviews", "hints", "INTEGER NOT NULL DEFAULT 1")?;
     add("memory", "instance_id", "TEXT NOT NULL DEFAULT ''")?;
     add("memory", "last_chapter", "INTEGER NOT NULL DEFAULT 0")?;
+    add("memory", "snoozed_until", "INTEGER")?;
     add("memory_reviews", "passage_id", "TEXT NOT NULL DEFAULT ''")?;
     let sql: String = conn.query_row(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_reviews'",
@@ -846,7 +853,7 @@ impl StudyStore {
             conn,
             &format!(
                 "SELECT book, chapter, verse, last_verse, translation, created, due, stability, difficulty,
-                        reps, lapses, last_review, {META}, instance_id, last_chapter FROM memory"
+                        reps, lapses, last_review, {META}, instance_id, last_chapter, snoozed_until FROM memory"
             ),
             |r| {
                 let first = verse(r)?;
@@ -866,13 +873,17 @@ impl StudyStore {
                 };
                 let instance_id: String = r.get(16)?;
                 let created: i64 = r.get(5)?;
-                Ok((first, last, r.get::<_, String>(4)?, created, schedule, instance_id, meta(r, 12)?))
+                let snoozed_until = snoozed(r.get(18)?);
+                let row = (first, last, r.get::<_, String>(4)?, created, schedule, instance_id, snoozed_until);
+                Ok((row, meta(r, 12)?))
             },
         )?;
         // Reloading (after a failed transaction, say) keeps each passage's version.
         let before = std::mem::take(&mut self.memory);
         self.memory_revs.clear();
-        for (first, last, translation, created, schedule, instance_id, (rev, deleted)) in memory {
+        for ((first, last, translation, created, schedule, instance_id, snoozed_until), (rev, deleted)) in
+            memory
+        {
             saw(&rev);
             let Some(first) = first else { continue };
             if !deleted {
@@ -891,7 +902,17 @@ impl StudyStore {
                 };
                 self.memory.insert(
                     first.key(),
-                    Memorised { first, last, translation, created, schedule, progress, version, instance_id },
+                    Memorised {
+                        first,
+                        last,
+                        translation,
+                        created,
+                        schedule,
+                        progress,
+                        version,
+                        instance_id,
+                        snoozed_until,
+                    },
                 );
             }
             self.memory_revs.insert(first.key(), rev);
@@ -1618,6 +1639,7 @@ impl StudyStore {
                 progress: Progress::NEW,
                 version: s.new_memory_version(),
                 instance_id: stamp_id(&rev.stamp),
+                snoozed_until: None,
             };
             s.store_memorised(first, Some(m), rev)
         })?;
@@ -1822,10 +1844,28 @@ impl StudyStore {
         self.transaction(|s| {
             s.put_review(first, Review { at, grade, hints })?;
             let Some(current) = s.memory.get(&first.key()).cloned() else { return Ok(()) };
-            s.put_memorised(&current)
+            s.put_memorised(&Memorised { snoozed_until: None, ..current })
         })?;
         self.generation += 1;
         Ok(())
+    }
+
+    /// Keeps the passage that starts at `first` out of the suggestions until `until` (Unix
+    /// seconds). Whether there was one to snooze.
+    pub fn snooze(&mut self, first: VerseRef, until: i64) -> Result<bool> {
+        self.set_snoozed_until(first, Some(until))
+    }
+
+    /// Lets the passage that starts at `first` be suggested again. Whether there was one.
+    pub fn unsnooze(&mut self, first: VerseRef) -> Result<bool> {
+        self.set_snoozed_until(first, None)
+    }
+
+    fn set_snoozed_until(&mut self, first: VerseRef, snoozed_until: Option<i64>) -> Result<bool> {
+        let Some(m) = self.memory.get(&first.key()).cloned() else { return Ok(false) };
+        self.transaction(|s| s.put_memorised(&Memorised { snoozed_until, ..m }))?;
+        self.generation += 1;
+        Ok(true)
     }
 
     fn put_memorised(&mut self, m: &Memorised) -> Result<()> {
@@ -1854,18 +1894,20 @@ impl StudyStore {
                 });
             let instance_id = passage.as_ref().map_or("", |m| m.instance_id.as_str());
             let last_chapter = passage.as_ref().map_or(0, |m| m.last.chapter);
+            let snoozed_until = passage.as_ref().and_then(|m| m.snoozed_until);
             self.exec(
                 "INSERT INTO memory(book, chapter, verse, last_verse, translation, created, due,
                      stability, difficulty, reps, lapses, last_review, updated_ms, device, deleted, seq,
-                     instance_id, last_chapter)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     instance_id, last_chapter, snoozed_until)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(book, chapter, verse) DO UPDATE SET
                      last_verse = excluded.last_verse, translation = excluded.translation,
                      created = excluded.created, due = excluded.due, stability = excluded.stability,
                      difficulty = excluded.difficulty, reps = excluded.reps, lapses = excluded.lapses,
                      last_review = excluded.last_review, updated_ms = excluded.updated_ms,
                      device = excluded.device, deleted = excluded.deleted, seq = excluded.seq,
-                     instance_id = excluded.instance_id, last_chapter = excluded.last_chapter",
+                     instance_id = excluded.instance_id, last_chapter = excluded.last_chapter,
+                     snoozed_until = excluded.snoozed_until",
                 params![
                     first.book.info().code,
                     first.chapter,
@@ -1884,7 +1926,8 @@ impl StudyStore {
                     passage.is_none(),
                     rev.seq,
                     instance_id,
-                    last_chapter
+                    last_chapter,
+                    snoozed_until
                 ],
             )?;
         }
@@ -2160,6 +2203,7 @@ impl StudyStore {
                         lapses: m.schedule.lapses,
                         last_review: m.schedule.last_review.map(rfc3339),
                         instance_id: m.instance_id.clone(),
+                        snoozed_until: m.snoozed_until.map(rfc3339),
                         reviews: self
                             .reviews
                             .get(&m.first.key())
@@ -2446,6 +2490,7 @@ impl StudyStore {
                 lapses: m.lapses,
                 last_review,
                 instance_id: m.instance_id.clone(),
+                snoozed_until: snoozed(m.snoozed_until.as_deref().and_then(parse_rfc3339)),
                 stamp: stamp(m.updated_ms, &m.device, newest),
                 deleted: false,
             });
@@ -2704,6 +2749,7 @@ impl StudyStore {
                 lapses: s.map_or(0, |s| s.lapses),
                 last_review: s.and_then(|s| s.last_review),
                 instance_id: m.map(|m| m.instance_id.clone()).unwrap_or_default(),
+                snoozed_until: m.and_then(|m| m.snoozed_until),
                 stamp: rev.stamp.clone(),
                 deleted: m.is_none(),
             });
@@ -3012,6 +3058,7 @@ impl StudyStore {
                     || m.schedule.reps != c.reps
                     || m.schedule.lapses != c.lapses
                     || m.schedule.last_review != c.last_review
+                    || m.snoozed_until != c.snoozed_until
             });
             // Stamped here, after the recalls it drops: their tombstones don't retire its schedule.
             let restamp = match lww(local.as_ref().map(|(s, l)| (s, *l)), (&c.stamp, !c.deleted), mode) {
@@ -3067,6 +3114,7 @@ impl StudyStore {
                     progress: Progress::NEW,
                     version,
                     instance_id,
+                    snoozed_until: snoozed(c.snoozed_until),
                 })
             };
             if let Some(m) = &passage {
@@ -3273,6 +3321,8 @@ struct ExportMemorised {
     last_review: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snoozed_until: Option<String>,
     /// Every recall, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviews: Vec<ExportReview>,
@@ -3630,6 +3680,49 @@ mod tests {
         assert_eq!(m.schedule.stability, saved.schedule.stability);
         assert!(restored.memorised_at(v(18)).is_none());
         assert_eq!(restored.reviews(v(16)), s.reviews(v(16)), "and so does every recall");
+    }
+
+    #[test]
+    fn a_snooze_is_kept_ended_by_a_recall_and_backed_up() {
+        let dir = std::env::temp_dir().join(format!("bible-rs-snooze-{}", std::process::id()));
+        let path = dir.join("study.sqlite");
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = |n| VerseRef::new(BookId(42), 3, n);
+        let t = now();
+        let until = t + 3 * 86_400;
+        {
+            let mut s = StudyStore::open(&path).unwrap();
+            s.memorise(v(16), v(16), "kjv").unwrap();
+            s.memorise(v(18), v(18), "kjv").unwrap();
+            assert!(!s.snooze(v(17), until).unwrap(), "nothing starts there");
+            assert!(s.snooze(v(16), until).unwrap());
+            assert!(s.snooze(v(18), until).unwrap());
+            let m = s.memorised_at(v(16)).unwrap();
+            assert!(m.is_snoozed(t) && !m.is_suggested(t));
+            assert!(m.is_suggested(until), "suggested again once it wakes");
+            assert_eq!(s.memorised_by(MemoryOrder::Priority, t).last().unwrap().first, v(18));
+        }
+        let mut s = StudyStore::open(&path).unwrap();
+        assert_eq!(s.memorised_at(v(16)).unwrap().snoozed_until, Some(until), "kept on disk");
+        assert!(s.unsnooze(v(18)).unwrap());
+        s.review(v(16), Grade::Good, false, t).unwrap();
+        assert_eq!(s.memorised_at(v(16)).unwrap().snoozed_until, None, "a recall ends it");
+        s.snooze(v(16), until).unwrap();
+        let s = StudyStore::open(&path).unwrap();
+        assert_eq!(s.memorised_at(v(16)).unwrap().snoozed_until, Some(until));
+        assert_eq!(s.memorised_at(v(18)).unwrap().snoozed_until, None);
+
+        let backup = s.export_json_with("KJV", |_| None, Include::EVERYTHING).unwrap();
+        let mut restored = StudyStore::open_in_memory().unwrap();
+        restored.import_json(&backup).unwrap();
+        assert_eq!(restored.memorised_at(v(16)).unwrap().snoozed_until, Some(until), "a backup keeps it");
+        assert_eq!(restored.memorised_at(v(18)).unwrap().snoozed_until, None);
+
+        let mut s = s;
+        s.forget(v(16)).unwrap();
+        s.memorise(v(16), v(16), "kjv").unwrap();
+        assert_eq!(s.memorised_at(v(16)).unwrap().snoozed_until, None, "memorised again, it starts awake");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn isaiah(chapter: u8, verse: u8) -> VerseRef {
@@ -4996,6 +5089,33 @@ mod sync_tests {
             let passages: Vec<_> = s.memorised().iter().map(|m| (m.first, m.last)).collect();
             assert_eq!(passages, [(isaiah(52, 13), isaiah(53, 3))], "the newer one wins");
         }
+    }
+
+    #[test]
+    fn a_snooze_and_its_end_sync_newest_wins() {
+        let (mut a, clock_a) = device("aaaa", T0);
+        let (mut b, clock_b) = device("bbbb", T0);
+        let until = T0 / 1000 + 7 * 86_400;
+        a.memorise(v(16), v(16), "kjv").unwrap();
+        sync(&a, &mut b);
+        later(&clock_a, 10);
+        assert!(a.snooze(v(16), until).unwrap());
+        sync(&a, &mut b);
+        assert_eq!(b.memorised_at(v(16)).unwrap().snoozed_until, Some(until));
+        later(&clock_b, 20);
+        assert!(b.unsnooze(v(16)).unwrap());
+        sync(&b, &mut a);
+        assert_eq!(a.memorised_at(v(16)).unwrap().snoozed_until, None, "unsnoozing travels too");
+        // A recall elsewhere ends a snooze made here before it.
+        later(&clock_a, 30);
+        a.snooze(v(16), until).unwrap();
+        sync(&a, &mut b);
+        later(&clock_b, 40);
+        b.review(v(16), Grade::Good, false, b.now_s()).unwrap();
+        assert_eq!(b.memorised_at(v(16)).unwrap().snoozed_until, None);
+        sync(&b, &mut a);
+        let m = a.memorised_at(v(16)).unwrap();
+        assert_eq!((m.snoozed_until, m.schedule.reps), (None, 1));
     }
 
     #[test]

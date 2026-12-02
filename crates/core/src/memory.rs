@@ -386,7 +386,7 @@ pub fn interval_label(now: i64, due: i64) -> String {
 pub enum MemoryOrder {
     /// Suggested first (see [`Memorised::is_suggested`]): those relearning after Again, then
     /// those a recall now would strengthen most, then those never recalled. Then the rest, those
-    /// most worth practising early first.
+    /// most worth practising early first, and the snoozed last.
     Priority,
     /// As the Bible has them.
     Bible,
@@ -409,6 +409,9 @@ pub struct Memorised {
     /// Tells this instance of the passage from any that replace it on any device: made from the
     /// stamp it was added with, and synced. Empty for passages added before it was.
     pub instance_id: String,
+    /// Unix seconds until which it stays out of the suggestions: set aside by the reader, and
+    /// cleared by a recall. Synced with the passage.
+    pub snoozed_until: Option<i64>,
 }
 
 impl Memorised {
@@ -470,14 +473,24 @@ impl Memorised {
         self.schedule.is_relearning()
     }
 
-    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back.
+    /// Set aside until later than `now`.
+    pub fn is_snoozed(&self, now: i64) -> bool {
+        self.snoozed_until.is_some_and(|until| until > now)
+    }
+
+    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back,
+    /// unless it is snoozed.
     pub fn is_suggested(&self, now: i64) -> bool {
-        self.is_new() || self.is_relearning() || self.schedule.recall_chance(now).is_none_or(|r| r < 0.9)
+        !self.is_snoozed(now)
+            && (self.is_new()
+                || self.is_relearning()
+                || self.schedule.recall_chance(now).is_none_or(|r| r < 0.9))
     }
 
     /// [`MemoryOrder::Priority`]'s order.
     pub fn priority_cmp(&self, other: &Memorised, now: i64) -> Ordering {
         let tier = |m: &Memorised| match () {
+            _ if m.is_snoozed(now) => 4,
             _ if !m.is_suggested(now) => 3,
             _ if m.is_relearning() => 0,
             _ if m.is_new() => 2,
@@ -1062,7 +1075,26 @@ mod tests {
             progress,
             version: 0,
             instance_id: String::new(),
+            snoozed_until: None,
         }
+    }
+
+    #[test]
+    fn a_snoozed_passage_is_not_suggested_until_it_wakes() {
+        let now = NOW + 200 * DAY;
+        let mut m = passage(1, &[]);
+        assert!(!m.is_snoozed(now) && m.is_suggested(now));
+        m.snoozed_until = Some(now + 3 * DAY);
+        assert!(m.is_snoozed(now) && !m.is_suggested(now));
+        assert!(m.is_snoozed(now + 3 * DAY - 1));
+        assert!(
+            !m.is_snoozed(now + 3 * DAY) && m.is_suggested(now + 3 * DAY),
+            "it wakes when the time comes"
+        );
+        let again = passage(2, &[review(199, Grade::Good, false), review(199, Grade::Again, false)]);
+        let snoozed = Memorised { snoozed_until: Some(now + DAY), ..again.clone() };
+        assert!(!snoozed.is_suggested(now), "even relearning");
+        assert_eq!(snoozed.priority_cmp(&again, now), Ordering::Greater);
     }
 
     #[test]

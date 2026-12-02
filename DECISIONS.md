@@ -209,6 +209,12 @@ verses, like a highlight, rather than a separate flashcard app inside this one.
   (`R · ln(S_after_good / S_now)`, peaking in the ~70–80 % sweet spot) with `Again` pinned first
   and `New` at the end of Suggested. Tapping a passage recalls just that passage; **Practise** (or
   a book's Practise button in Bible order) queues only the Suggested passages in the active order.
+- **Snooze** sets a passage aside for 1 day, 3 days, 1 week or 1 month. It stays out of the way:
+  only a row's context menu (and, on iPhone, its swipe actions) offers it, and a snoozed row shows
+  no date, just a muted **Snoozed** group at the end of Priority. Snoozed passages aren't
+  Suggested, so Practise skips them (Practise all too, unless every passage is snoozed). Recalling
+  a passage ends its snooze. `memory.snoozed_until` is part of the passage's synced row, so a
+  snooze, an Unsnooze or a recall that clears it travels newest-wins with everything else.
 - **Mastery ring, fluency colour, and per-passage hints.** Each row shows a logarithmic 1-year
   stability ring (0.5–365 days, dashed when new), coloured by recent fluency (effortful/hinted,
   clean, fluent). New passages start with the reader's default recall hints setting (First letters

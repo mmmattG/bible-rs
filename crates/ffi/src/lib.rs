@@ -336,8 +336,11 @@ pub struct MemorisedPassage {
     /// Tells this instance from a replacement with the same range, translation and start (added
     /// again in the same second, say). Lasts only while the app runs.
     pub version: u64,
-    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back.
+    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back,
+    /// and not snoozed.
     pub suggested: bool,
+    /// Set aside for now: out of the suggestions until its snooze ends or it is recalled.
+    pub snoozed: bool,
     /// Last graded Again.
     pub relearning: bool,
     /// How well it is known, from 0 to 1 (a year's stability). `None` until its first recall.
@@ -360,6 +363,7 @@ impl MemorisedPassage {
             created: m.created,
             version: m.version,
             suggested: m.is_suggested(now),
+            snoozed: m.is_snoozed(now),
             relearning: m.is_relearning(),
             mastery: m.progress.mastery(),
             fluency: m.progress.fluency.into(),
@@ -1082,6 +1086,18 @@ impl Bible {
     /// Stops memorising the passage that starts at `first`.
     pub fn forget(&self, first: VerseRef) -> Result<(), BibleError> {
         Ok(self.study().forget(first.core()?)?)
+    }
+
+    /// Keeps the passage that starts at `first` out of the suggestions for `days` days, or until
+    /// it is recalled. Whether there was one to snooze.
+    pub fn snooze(&self, first: VerseRef, days: u32) -> Result<bool, BibleError> {
+        let until = study::now() + i64::from(days) * 86_400;
+        Ok(self.study().snooze(first.core()?, until)?)
+    }
+
+    /// Lets the passage that starts at `first` be suggested again. Whether there was one.
+    pub fn unsnooze(&self, first: VerseRef) -> Result<bool, BibleError> {
+        Ok(self.study().unsnooze(first.core()?)?)
     }
 
     /// The passage being memorised that a verse is part of.

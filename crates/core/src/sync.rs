@@ -400,6 +400,9 @@ pub struct MemoryChange {
     /// Tells this instance of the passage from any that replace it (empty in older files).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instance_id: String,
+    /// Unix seconds until which the passage is snoozed (absent: it isn't).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
     #[serde(flatten)]
     pub stamp: Stamp,
     #[serde(default, skip_serializing_if = "is_false")]
