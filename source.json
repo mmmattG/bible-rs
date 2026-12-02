@@ -23,6 +23,16 @@
       "minOSVersion": "17.0",
       "versions": [
         {
+          "version": "0.2.218",
+          "date": "2026-12-02T03:46:54Z",
+          "localizedDescription": "Changes since ios-v0.2.0-b211:\n\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Bump SideStore version per build (0.2.<build>) so in-app updates appear automatically",
+          "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.218-b218/Bible-0.2.218-b218-unsigned.ipa",
+          "size": 12329054,
+          "minOSVersion": "17.0",
+          "buildVersion": "218",
+          "sha256": "21dc7f1d82dc81d264d9cd452b1f7529f74e535ba89540c37ae7bdcce2025b4c"
+        },
+        {
           "version": "0.2.0",
           "date": "2026-12-02T03:30:51Z",
           "localizedDescription": "Changes since ios-v0.2.0-b211:\n\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b211 [skip ci] (5e05ba1)",
@@ -57,11 +67,11 @@
         "entitlements": [],
         "privacy": {}
       },
-      "version": "0.2.0",
-      "versionDate": "2026-12-02T03:30:51Z",
-      "versionDescription": "Changes since ios-v0.2.0-b211:\n\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• chore(ios): update SideStore source.json for ios-v0.2.0-b211 [skip ci] (5e05ba1)",
-      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.0-b215/Bible-0.2.0-b215-unsigned.ipa",
-      "size": 12329051
+      "version": "0.2.218",
+      "versionDate": "2026-12-02T03:46:54Z",
+      "versionDescription": "Changes since ios-v0.2.0-b211:\n\n• Refine Memory collection with mastery rings, fluency, and per-passage hints (551f98c)\n• Support cross-chapter verse memorisation and recall (27947a2)\n• Bump SideStore version per build (0.2.<build>) so in-app updates appear automatically",
+      "downloadURL": "https://github.com/mmmattG/bible-rs/releases/download/ios-v0.2.218-b218/Bible-0.2.218-b218-unsigned.ipa",
+      "size": 12329054
     }
   ],
   "news": []
