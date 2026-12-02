@@ -6,8 +6,9 @@
 //! Layouts are cached per chapter and invalidated when typography, width, theme or the set of
 //! columns changes; a verse anchor keeps the reading position stable across those changes.
 //!
-//! Clicking a verse selects it, shift-click extends the selection to whole verses; dragging across
-//! the text chooses words, within one chapter, for a highlight of just those words.
+//! Clicking a verse selects it, shift-click extends the selection to whole verses (on into other
+//! chapters of the book); dragging across the text chooses words, within one chapter, for a
+//! highlight of just those words.
 
 pub mod layout;
 pub mod recall;
@@ -52,6 +53,16 @@ impl Jump {
     }
 }
 
+/// The verses of chapter `c` that show a passage being memorised: where each one with verses in
+/// it starts there (verse 1, for one running on from the chapter before).
+pub fn memorised_marks(study: &StudyStore, c: ChapterIdx) -> Vec<u8> {
+    study
+        .memorised_in_chapter(c)
+        .iter()
+        .map(|m| if c == m.first.chapter_idx() { m.first.verse } else { 1 })
+        .collect()
+}
+
 /// The anchor offset that puts a passage (`top..bottom` in its chapter's layout) in the middle
 /// of the part of the view below the toolbar. A passage too tall for that starts near the top
 /// instead, so as much of it shows as fits. The offset may be negative: the end of the chapter
@@ -83,8 +94,6 @@ pub struct Env<'a> {
     /// The reader's width is changing frame by frame (the sidebar sliding): typeset only what is
     /// on screen, not the neighbouring chapters, which would be laid out again next frame.
     pub resizing: bool,
-    /// A recall hints at hidden words with their first letters.
-    pub recall_letters: bool,
     pub reduce_motion: bool,
 }
 
@@ -260,12 +269,30 @@ impl Reader {
         self.cache.clear();
     }
 
+    /// Every verse selected, in order: across chapters, each one between runs to its last verse.
     pub fn selected_refs(&self) -> Vec<VerseRef> {
         let Some((a, b)) = self.selection else { return Vec::new() };
-        if a.book != b.book || a.chapter != b.chapter {
+        if a.book != b.book || b < a {
             return vec![a];
         }
-        (a.verse..=b.verse).map(|v| VerseRef::new(a.book, a.chapter, v)).collect()
+        a.chapter_idx()
+            .through(b.chapter_idx())
+            .flat_map(|c| {
+                let from = if c == a.chapter_idx() { a.verse } else { 1 };
+                let to = if c == b.chapter_idx() {
+                    b.verse
+                } else {
+                    self.cache
+                        .get(&c)
+                        .and_then(|ch| {
+                            ch.layout.blocks.iter().flat_map(|bl| bl.verses.iter().map(|&(_, _, n)| n)).max()
+                        })
+                        .unwrap_or_else(|| c.kjv_verses())
+                        .max(from)
+                };
+                (from..=to).map(move |v| VerseRef::new(c.book(), c.chapter(), v))
+            })
+            .collect()
     }
 
     /// The words chosen, and the translation whose text they were counted in, when words rather
@@ -284,7 +311,7 @@ impl Reader {
         // Clicking the verse of chosen words selects it whole, rather than letting go of it.
         let words = self.text_selection.take().is_some();
         match (self.selection, extend) {
-            (Some((a, _)), true) if a.book == v.book && a.chapter == v.chapter => {
+            (Some((a, _)), true) if a.book == v.book => {
                 self.selection = Some(if v < a { (v, a) } else { (a, v) });
             }
             (Some((a, b)), false) if a == v && b == v && !words => self.selection = None,
@@ -297,7 +324,7 @@ impl Reader {
         self.selection = v.map(|v| (v, v));
     }
 
-    /// Selects `from..=to`, as shift-clicking `to` would (a range stays within one chapter).
+    /// Selects `from..=to`, as shift-clicking `to` would (a range stays within one book).
     pub fn select_range(&mut self, from: VerseRef, to: VerseRef) {
         self.selection = Some((from, from));
         self.select(to, true);
@@ -700,11 +727,10 @@ impl Reader {
                 let bo = origin + block.pos;
                 // Recalling: the passage's words hidden until revealed, everything else dimmed.
                 if let Some(recall) = &self.recall {
-                    let passage = block.column == 0
-                        && ch == recall.passage.first.chapter_idx()
-                        && block.verses.iter().any(|(_, _, n)| recall.contains(*n));
+                    let passage =
+                        block.column == 0 && block.verses.iter().any(|(_, _, n)| recall.contains(ch, *n));
                     if passage {
-                        recall.paint_block(&painter, block, bo.to_pos2(), p, self.em, env.recall_letters);
+                        recall.paint_block(&painter, ch, block, bo.to_pos2(), p, self.em);
                     } else {
                         recall::paint_dimmed(&painter, bo.to_pos2(), &block.galley, p.ink);
                     }
@@ -819,6 +845,7 @@ impl Reader {
                 }
             }
             // Margin markers (notes, bookmarks) at each verse's first line, 32 pt right of the text.
+            let memorised = memorised_marks(env.study, ch);
             let right = geom.x0 + geom.total_w + layout::MARKER_GAP * self.em / layout::DESIGN_EM;
             for a in l.anchors.iter().filter(|a| a.column == 0) {
                 let vref = VerseRef::new(ch.book(), ch.chapter(), a.number);
@@ -865,8 +892,7 @@ impl Reader {
                     }
                     x += 24.0;
                 }
-                // The first verse of a passage being memorised.
-                if env.study.memorised_at(vref).is_some_and(|m| m.first == vref) {
+                if memorised.contains(&a.number) {
                     let r = Rect::from_center_size(pos2(x + 10.0, cy), vec2(16.0, 16.0));
                     icons::cards(&painter, r, p.accent);
                     x += 24.0;
@@ -1044,7 +1070,7 @@ impl Reader {
             recall.step(recall::Step::NextWord);
             ui.ctx().request_repaint();
         }
-        recall::bar(recall, ui, rect, env.theme.palette(), env.recall_letters, env.study, actions);
+        recall::bar(recall, ui, rect, env.theme.palette(), actions);
     }
 
     /// The place in the text at `pt`: in a block of verse text under it. While words are being

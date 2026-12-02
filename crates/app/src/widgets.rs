@@ -79,6 +79,9 @@ pub fn toolbar_button(
 ) -> Response {
     let id = ui.scope_id().with(("toolbar-button", tooltip));
     let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    // Named as the tooltip is, without its shortcut.
+    let name = tooltip.split(" (").next().unwrap_or(tooltip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     if on || enabled {
         segment_fill(ui, &resp, rect, p, on, flat);
     }

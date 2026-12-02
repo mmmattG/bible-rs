@@ -764,6 +764,27 @@ mod tests {
     }
 
     #[test]
+    fn a_passage_across_chapters_shares_through_the_folder() {
+        let dir = TempDir::new("share-chapters");
+        let lib = FolderLibrary::open(&dir.0).unwrap();
+        let (mut a, clock) = device(T0);
+        let (mut b, _) = device(T0 + 5);
+        let isaiah = |c, n| VerseRef::new(BookId::from_code("ISA").unwrap(), c, n);
+        a.memorise(isaiah(52, 13), isaiah(53, 12), "kjv").unwrap();
+        lib.sync(&mut a).unwrap();
+        lib.sync(&mut b).unwrap();
+        let m = b.memorised_at(isaiah(53, 1)).cloned().unwrap();
+        assert_eq!((m.first, m.last), (isaiah(52, 13), isaiah(53, 12)));
+
+        later(&clock, 1000);
+        a.review(isaiah(52, 13), crate::memory::Grade::Good, false, (T0 + 1000) / 1000).unwrap();
+        lib.sync(&mut a).unwrap();
+        lib.sync(&mut b).unwrap();
+        assert_eq!(b.reviews(isaiah(52, 13)).len(), 1);
+        assert_eq!(b.memorised_at(isaiah(53, 12)).unwrap().schedule.reps, 1);
+    }
+
+    #[test]
     fn a_note_edited_on_both_keeps_a_conflict_copy_on_both() {
         let dir = TempDir::new("conflict");
         let lib = FolderLibrary::open(&dir.0).unwrap();

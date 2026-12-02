@@ -5,6 +5,7 @@
 pub mod bookmarks;
 pub mod highlights;
 pub mod history;
+pub mod memory;
 pub mod notes;
 pub mod plans;
 pub mod translations;
@@ -32,6 +33,7 @@ pub enum Page {
     Notes,
     History,
     Plans,
+    Memory,
     /// The Ark of the Covenant in 3D: the website's page in a webview (`webview.rs`), which the
     /// app places over this page's area.
     Ark,
@@ -48,6 +50,7 @@ impl Page {
             Page::Notes => "Search notes",
             Page::History => "Search history",
             Page::Plans => "Search plans",
+            Page::Memory => "Search memory",
             Page::Ark => "",
         }
     }
@@ -61,6 +64,7 @@ impl Page {
             "notes" => Page::Notes,
             "history" => Page::History,
             "plans" => Page::Plans,
+            "memory" => Page::Memory,
             "ark" => Page::Ark,
             _ => return None,
         })
@@ -110,6 +114,7 @@ pub struct Pages {
     pub notes: notes::State,
     pub history: history::State,
     pub plans: plans::State,
+    pub memory: memory::State,
     /// Whether the page is scrolled (the toolbar then takes its material).
     pub scrolled: bool,
 }
@@ -169,6 +174,7 @@ impl Pages {
                     Page::Highlights => self.highlights.show(ui, content, env, actions),
                     Page::History => self.history.show(ui, content, env, actions),
                     Page::Plans => self.plans.show(ui, content, env, actions),
+                    Page::Memory => self.memory.show(ui, content, env, actions),
                     Page::Notes => self.notes.show_empty(ui, content, env, actions),
                     Page::Reader | Page::Ark => content.top(),
                 };

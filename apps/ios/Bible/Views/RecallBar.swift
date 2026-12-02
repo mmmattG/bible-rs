@@ -19,19 +19,12 @@ struct RecallBar: View {
                             .frame(width: 36, height: 36)
                             .background(Color(theme.fill), in: Circle())
                     }
-                    .accessibilityLabel("Back to reading")
+                    .accessibilityLabel(run.returnToMemory ? "Back to Memory" : "Back to reading")
                     .accessibilityIdentifier("end-recall")
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(run.passage.reference)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color(theme.ink))
-                            if run.queue.count > 1 {
-                                Text("\(run.index + 1) of \(run.queue.count)")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(theme.ink3))
-                            }
-                        }
+                        Text(run.passage.reference)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(theme.ink))
                         Text(status(run.status))
                             .font(.footnote)
                             .foregroundStyle(Color(theme.ink2))
@@ -72,9 +65,9 @@ struct RecallBar: View {
             .accessibilityIdentifier("skip-recall")
     }
 
-    /// The hint style, as a pop-up of its two choices.
+    /// This attempt's hints, as a pop-up of its two choices.
     private var hints: some View {
-        let letters = Binding(get: { store.settings.recallLetters }, set: { store.settings.recallLetters = $0 })
+        let letters = Binding(get: { store.recall?.hints ?? true }, set: { store.setRecallHints($0) })
         return Menu {
             Picker("Hints", selection: letters) {
                 Text("First letters").tag(true)
@@ -93,6 +86,7 @@ struct RecallBar: View {
             .background(Color(theme.fill), in: Capsule())
         }
         .accessibilityLabel("Hints")
+        .accessibilityIdentifier("recall-hints")
         .accessibilityValue(letters.wrappedValue ? "First letters" : "No hints")
     }
 

@@ -20,7 +20,6 @@ struct RootView: View {
                     store: store, theme: theme, style: typography(theme), translation: store.settings.translation,
                     readingLine: safeTop + 60, selection: store.selection, marksVersion: store.marksVersion,
                     onlineVersion: store.onlineVersion, jump: store.jump, recall: store.recall,
-                    recallLetters: store.settings.recallLetters,
                     onBooksPan: { state, translation, velocity in
                         switch state {
                         case .began, .changed:
@@ -99,6 +98,7 @@ struct RootView: View {
                 case .search: SearchView(theme: theme)
                 case .settings: SettingsView(theme: theme)
                 case .study: StudyView(theme: theme)
+                case .memory: StudyView(theme: theme, openMemory: true)
                 case .note(let ref): NoteEditor(ref: ref, theme: theme)
                 }
             }

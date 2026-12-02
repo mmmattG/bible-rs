@@ -51,15 +51,24 @@ pub enum Action {
     Memorise,
     /// Stop memorising the passages the selection touches, forgetting their recalls.
     StopMemorising,
-    /// Recall the memorised passages that are due, one after another in the reader.
+    /// Practise the suggested memorised passages (all of them if none are), one after another in
+    /// the reader, in the Memory page's order.
     StartRecall,
+    /// Practise these memorised passages (by first verse) in turn: the ones the Memory page shows.
+    PractisePassages(Vec<VerseRef>),
+    /// Recall just the memorised passage starting at this verse.
+    RecallPassage(VerseRef),
+    /// Stop memorising the passage starting at this verse, forgetting its recalls.
+    ForgetPassage(VerseRef),
     /// Reveal more or less of the passage being recalled.
     Recall(crate::reader::recall::Step),
     /// Grade the recall (`None`: Good) and go on to the next passage.
     RecallGrade(Option<bible_core::memory::Grade>),
     /// Go on from a passage the translation doesn't have all of, without grading it.
     SkipRecall,
+    /// Leave the recall for where it was started from.
     EndRecall,
+    /// Show or hide first letters on the passage being recalled.
     ToggleRecallHints,
     /// Start (or restart) a reading plan today; stop one.
     StartPlan(String),

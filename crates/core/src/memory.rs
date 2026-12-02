@@ -6,19 +6,26 @@
 //! passage due, so it comes back in the same session, and FSRS-6's same-day terms (w17 to w19)
 //! schedule a recall later the same day.
 //!
+//! A recall can show each hidden word's first letter as a hint. A passage's recalls are replayed
+//! in two phases (see [`replay`]): while every recall has hints, they schedule it as usual, but
+//! count for only the square root of their stability towards how well it is known; the first
+//! recall without hints starts from that head start, and from then on hinted recalls never add to
+//! it.
+//!
 //! A recall reveals a passage along one line, phrase by phrase: [`Reveal`] gives every char of
 //! the passage a place on that line, with a pause after each phrase, so a reveal can stop between
 //! phrases with all of one shown and none of the next.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::books::VerseRef;
+use crate::books::{ChapterIdx, VerseRef};
 use crate::model::VerseView;
 
 const DAY: i64 = 86_400;
 
 /// How well a passage was recalled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Grade {
     Again = 1,
     Hard = 2,
@@ -51,6 +58,8 @@ pub struct Review {
     /// Unix seconds.
     pub at: i64,
     pub grade: Grade,
+    /// Whether it showed first letters as hints.
+    pub hints: bool,
 }
 
 /// A passage's place in the schedule.
@@ -97,6 +106,12 @@ fn initial_difficulty(grade: f64) -> f64 {
     round8(W[4] - ((grade - 1.0) * W[5]).exp() + 1.0)
 }
 
+/// How many days a passage of this stability waits before it is due again: 1 to [`MAX_DAYS`].
+fn interval_days(stability: f64) -> f64 {
+    let interval_modifier = round8((RETENTION.powf(1.0 / DECAY) - 1.0) / forgetting_factor());
+    clamp((stability * interval_modifier + 0.5).floor(), 1.0, MAX_DAYS)
+}
+
 impl Schedule {
     /// A passage just added: due now.
     pub fn new(now: i64) -> Self {
@@ -105,6 +120,11 @@ impl Schedule {
 
     pub fn is_due(&self, now: i64) -> bool {
         self.due <= now
+    }
+
+    /// The last grade was Again, which left the passage due at once: relearning, as ts-fsrs has it.
+    pub fn is_relearning(&self) -> bool {
+        self.last_review.is_some() && self.last_review == Some(self.due)
     }
 
     /// FSRS's estimate, from 0 to 1, that the passage would be recalled at `now`. `None` until
@@ -129,13 +149,11 @@ impl Schedule {
         // ts-fsrs counts UTC date boundaries crossed, not whole 24-hour periods.
         let elapsed =
             self.last_review.map_or(0.0, |last| (now.div_euclid(DAY) - last.div_euclid(DAY)).max(0) as f64);
-        let interval_modifier = round8((RETENTION.powf(1.0 / DECAY) - 1.0) / forgetting_factor());
         let (s, d) = (self.stability, self.difficulty);
         let retrievability = if s > 0.0 { retrievability(s, elapsed) } else { 0.0 };
         let reviewed = self.last_review.is_some();
         let same_day = reviewed && elapsed == 0.0;
-        // The last grade was Again (it left the passage due at once): relearning, as ts-fsrs has it.
-        let relearning = self.last_review == Some(self.due);
+        let relearning = self.is_relearning();
 
         let mut candidates = [*self; 4];
         let mut days = [0.0f64; 4];
@@ -182,7 +200,7 @@ impl Schedule {
             if reviewed && !relearning && i == 0 {
                 next.lapses += 1;
             }
-            days[i] = clamp((next.stability * interval_modifier + 0.5).floor(), 1.0, MAX_DAYS);
+            days[i] = interval_days(next.stability);
         }
         // Again leaves it due: it comes back in this session. Relearning, the others only keep
         // their order; otherwise each waits at least a day longer than the one before.
@@ -195,6 +213,157 @@ impl Schedule {
         let mut out = candidates[i];
         out.due = now + days[i] as i64 * DAY;
         out
+    }
+
+    /// The schedule after one more recall, once a passage has gone without hints (see [`replay`]):
+    /// a hinted recall counts as Hard at best and never grows the stability, though Again still
+    /// lapses it.
+    pub fn step(&self, r: &Review) -> Schedule {
+        if !r.hints {
+            return self.next(r.grade, r.at);
+        }
+        let stepped = self.next(r.grade.min(Grade::Hard), r.at);
+        let stability = stepped.stability.min(self.stability);
+        let due = if r.grade == Grade::Again { r.at } else { r.at + interval_days(stability) as i64 * DAY };
+        Schedule { stability, due, ..stepped }
+    }
+
+    /// How much a recall at `now` would grow the stability, on a log scale, weighted by the chance
+    /// it succeeds: FSRS's growth for Good, short of the [`MAX_DAYS`] cap. It peaks well below
+    /// [`RETENTION`]: a passage still fresh has little to gain, and one mostly forgotten is likely
+    /// to fail.
+    pub fn expected_gain(&self, now: i64) -> f64 {
+        let r = self.recall_chance(now).unwrap_or(0.0);
+        let (s, d) = (self.stability, self.difficulty);
+        if s <= 0.0 || r <= 0.0 {
+            return 0.0;
+        }
+        let growth = 1.0 + W[8].exp() * (11.0 - d) * s.powf(-W[9]) * (((1.0 - r) * W[10]).exp() - 1.0);
+        let next = (s * growth.max(1.0)).min(MAX_DAYS);
+        (r * (next / s).max(1.0).ln()).max(0.0)
+    }
+}
+
+/// How easily a passage comes back, from its recent grades and whether they had hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fluency {
+    /// Never recalled.
+    New,
+    Effortful,
+    Clean,
+    Fluent,
+}
+
+/// What a passage's recalls add up to besides its schedule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Progress {
+    pub reviews: usize,
+    /// The stability earned without hints: hinted recalls alone count for the square root of theirs.
+    pub stability: f64,
+    /// Whether the next recall shows hints: as the last one did, and hints before the first.
+    pub hints: bool,
+    pub fluency: Fluency,
+}
+
+impl Progress {
+    pub const NEW: Progress = Progress { reviews: 0, stability: 0.0, hints: true, fluency: Fluency::New };
+
+    /// How well the passage is known, from 0 to 1: its stability on a log scale from half a day
+    /// to a year. `None` until its first recall. Short of a year it stays between 0.08 and 0.94,
+    /// so even after Again a little shows, and only a year looks whole.
+    pub fn mastery(&self) -> Option<f64> {
+        if self.reviews == 0 {
+            return None;
+        }
+        if self.stability >= MASTERED_DAYS {
+            return Some(1.0);
+        }
+        let (low, high) = (0.5f64.ln(), MASTERED_DAYS.ln());
+        let t = (self.stability.max(0.5).ln() - low) / (high - low);
+        Some(t.clamp(0.08, 0.94))
+    }
+}
+
+const MASTERED_DAYS: f64 = 365.0;
+const FLUENCY_ALPHA: f64 = 0.45;
+/// The most a hinted recall or an Again can show: effortful.
+const FLUENCY_CAP: f64 = 0.38;
+
+fn fluency_sample(r: &Review) -> f64 {
+    match (r.hints, r.grade) {
+        (_, Grade::Again) => 0.0,
+        (true, Grade::Hard) => 0.15,
+        (true, Grade::Good) => 0.30,
+        (true, Grade::Easy) => FLUENCY_CAP,
+        (false, Grade::Hard) => 0.35,
+        (false, Grade::Good) => 0.72,
+        (false, Grade::Easy) => 1.0,
+    }
+}
+
+/// Half a hinted stability on a log scale. Under a day it is kept, so Again isn't inflated.
+fn head_start(stability: f64) -> f64 {
+    if stability > 1.0 { stability.sqrt() } else { stability }
+}
+
+/// A passage's schedule and progress from its recalls, oldest first, for one added at `created`.
+///
+/// While every recall has hints, they schedule it as usual. The first without hints starts from
+/// the hinted stability's [`head_start`] at a moderate difficulty, due as that stability says, so
+/// a first miss without hints isn't a harsh lapse. Hinted recalls after that count as Hard at
+/// best and never grow the stability, though Again still lapses it.
+pub fn replay(created: i64, reviews: &[Review]) -> (Schedule, Progress) {
+    let mut cued = Schedule::new(created);
+    let mut unhinted: Option<Schedule> = None;
+    for r in reviews {
+        unhinted = match (unhinted, r.hints) {
+            (None, true) => {
+                cued = cued.next(r.grade, r.at);
+                None
+            }
+            (None, false) => {
+                let seeded = match cued.last_review {
+                    Some(last) => {
+                        let stability = head_start(cued.stability);
+                        let due = if cued.is_relearning() {
+                            last
+                        } else {
+                            last + (stability.round().max(1.0) as i64) * DAY
+                        };
+                        Schedule { due, stability, difficulty: 5.0, ..cued }
+                    }
+                    None => cued,
+                };
+                Some(seeded.next(r.grade, r.at))
+            }
+            (Some(s), _) => Some(s.step(r)),
+        };
+    }
+    let Some(last) = reviews.last() else { return (cued, Progress::NEW) };
+    let (schedule, stability) = match unhinted {
+        Some(s) => (s, s.stability),
+        None => (cued, head_start(cued.stability)),
+    };
+    let fluency = fluency_of(reviews);
+    (schedule, Progress { reviews: reviews.len(), stability, hints: last.hints, fluency })
+}
+
+/// How fluent recalls show a passage to be: a moving average of their [`fluency_sample`]s,
+/// starting from the first, capped when the last was hinted or Again.
+fn fluency_of(reviews: &[Review]) -> Fluency {
+    let Some((first, rest)) = reviews.split_first() else { return Fluency::New };
+    let last = rest.last().unwrap_or(first);
+    let mut fluency = rest
+        .iter()
+        .map(fluency_sample)
+        .fold(fluency_sample(first), |f, sample| FLUENCY_ALPHA * sample + (1.0 - FLUENCY_ALPHA) * f);
+    if last.grade == Grade::Again || last.hints {
+        fluency = fluency.min(FLUENCY_CAP);
+    }
+    match fluency {
+        f if f < 0.45 => Fluency::Effortful,
+        f if f < 0.82 => Fluency::Clean,
+        _ => Fluency::Fluent,
     }
 }
 
@@ -215,13 +384,16 @@ pub fn interval_label(now: i64, due: i64) -> String {
 /// How a list of memorised passages is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryOrder {
-    /// The least likely to be recalled first, led by those never recalled.
-    Fading,
+    /// Suggested first (see [`Memorised::is_suggested`]): those relearning after Again, then
+    /// those a recall now would strengthen most, then those never recalled. Then the rest, those
+    /// most worth practising early first.
+    Priority,
     /// As the Bible has them.
     Bible,
 }
 
-/// A passage being memorised: verses `first..=last` of one chapter, learnt in one translation.
+/// A passage being memorised: verses `first..=last` of one book, perhaps across chapters, learnt
+/// in one translation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Memorised {
     pub first: VerseRef,
@@ -229,6 +401,14 @@ pub struct Memorised {
     pub translation: String,
     pub created: i64,
     pub schedule: Schedule,
+    pub progress: Progress,
+    /// Tells this instance of the passage from any that replace it, even one with the same range,
+    /// translation and start: a store hands out a new one each time a passage is added or
+    /// replaced. Not stored or synced.
+    pub version: u64,
+    /// Tells this instance of the passage from any that replace it on any device: made from the
+    /// stamp it was added with, and synced. Empty for passages added before it was.
+    pub instance_id: String,
 }
 
 impl Memorised {
@@ -240,13 +420,75 @@ impl Memorised {
         self.first <= last && first <= self.last
     }
 
-    /// "John 3:16" or "John 3:16–18".
+    /// Whether it has verses in chapter `c`.
+    pub fn covers_chapter(&self, c: ChapterIdx) -> bool {
+        self.first.chapter_idx() <= c && c <= self.last.chapter_idx()
+    }
+
+    /// "John 3:16", "John 3:16–18" or "Isaiah 52:13–53:12".
     pub fn reference(&self) -> String {
-        if self.first == self.last {
-            self.first.to_string()
+        format!("{} {}", self.first.book.ref_name(), self.chapter_and_verses())
+    }
+
+    /// The reference without the book: "3:16", "3:16–18" or "52:13–53:12".
+    pub fn chapter_and_verses(&self) -> String {
+        let (first, last) = (self.first, self.last);
+        if first == last {
+            format!("{}:{}", first.chapter, first.verse)
+        } else if first.chapter == last.chapter {
+            format!("{}:{}–{}", first.chapter, first.verse, last.verse)
         } else {
-            format!("{}–{}", self.first, self.last.verse)
+            format!("{}:{}–{}:{}", first.chapter, first.verse, last.chapter, last.verse)
         }
+    }
+
+    /// Whether this is the version of a passage a recall started on: the same range,
+    /// translation, start and [`version`](Self::version). A recall of a version replaced
+    /// meanwhile mustn't be graded as this one.
+    pub fn is_version(
+        &self,
+        first: VerseRef,
+        last: VerseRef,
+        translation: &str,
+        created: i64,
+        version: u64,
+    ) -> bool {
+        (self.first, self.last, self.translation.as_str(), self.created, self.version)
+            == (first, last, translation, created, version)
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.progress.reviews == 0
+    }
+
+    /// Works out the schedule and progress from this version's recalls, oldest first.
+    pub fn reconcile(&mut self, reviews: &[Review]) {
+        (self.schedule, self.progress) = replay(self.created, reviews);
+    }
+
+    pub fn is_relearning(&self) -> bool {
+        self.schedule.is_relearning()
+    }
+
+    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back.
+    pub fn is_suggested(&self, now: i64) -> bool {
+        self.is_new() || self.is_relearning() || self.schedule.recall_chance(now).is_none_or(|r| r < 0.9)
+    }
+
+    /// [`MemoryOrder::Priority`]'s order.
+    pub fn priority_cmp(&self, other: &Memorised, now: i64) -> Ordering {
+        let tier = |m: &Memorised| match () {
+            _ if !m.is_suggested(now) => 3,
+            _ if m.is_relearning() => 0,
+            _ if m.is_new() => 2,
+            _ => 1,
+        };
+        let (a, b) = (tier(self), tier(other));
+        a.cmp(&b).then_with(|| match a {
+            0 => self.schedule.last_review.cmp(&other.schedule.last_review),
+            2 => Ordering::Equal,
+            _ => other.schedule.expected_gain(now).total_cmp(&self.schedule.expected_gain(now)),
+        })
     }
 }
 
@@ -539,6 +781,301 @@ mod tests {
             let practised = s.next(Grade::Good, at);
             assert!(practised.due >= s.due, "{at}: {practised:?} vs {s:?}");
         }
+    }
+
+    fn review(day: i64, grade: Grade, hints: bool) -> Review {
+        Review { at: NOW + day * DAY, grade, hints }
+    }
+
+    fn progress_of(reviews: &[Review]) -> Progress {
+        replay(NOW, reviews).1
+    }
+
+    #[test]
+    fn a_passage_never_recalled_is_new_with_hints() {
+        let (schedule, progress) = replay(NOW, &[]);
+        assert_eq!(schedule, Schedule::new(NOW));
+        assert_eq!(progress, Progress::NEW);
+        assert_eq!(progress.mastery(), None);
+        assert!(progress.hints);
+    }
+
+    #[test]
+    fn recalls_without_hints_schedule_as_fsrs_does() {
+        let log =
+            [review(0, Grade::Good, false), review(3, Grade::Hard, false), review(9, Grade::Good, false)];
+        let fsrs = log.iter().fold(Schedule::new(NOW), |s, r| s.next(r.grade, r.at));
+        let (schedule, progress) = replay(NOW, &log);
+        assert_eq!(schedule, fsrs);
+        assert_eq!(progress.stability, fsrs.stability);
+        assert!(!progress.hints);
+    }
+
+    #[test]
+    fn hinted_recalls_schedule_as_usual_but_count_for_the_square_root() {
+        let log = [review(0, Grade::Good, true), review(3, Grade::Good, true), review(10, Grade::Good, true)];
+        let cued = log.iter().fold(Schedule::new(NOW), |s, r| s.next(r.grade, r.at));
+        let (schedule, progress) = replay(NOW, &log);
+        assert_eq!(schedule, cued, "timing follows the recalls as they went");
+        assert!(cued.stability > 1.0);
+        assert_eq!(progress.stability, cued.stability.sqrt());
+        assert!(progress.hints);
+
+        let again = progress_of(&[review(0, Grade::Again, true)]);
+        assert_eq!(again.stability, W[0], "under a day isn't inflated by the square root");
+    }
+
+    #[test]
+    fn letting_go_of_hints_starts_from_a_head_start() {
+        let hinted =
+            [review(0, Grade::Good, true), review(3, Grade::Good, true), review(10, Grade::Good, true)];
+        let (cued, before) = replay(NOW, &hinted);
+        let mut log = hinted.to_vec();
+        log.push(review(10 + cued.stability.sqrt().round() as i64, Grade::Good, false));
+        let (schedule, after) = replay(NOW, &log);
+        assert!(after.mastery() >= before.mastery(), "{before:?} -> {after:?}");
+        assert!(after.stability > before.stability, "a clean recall on time grows it");
+        assert!((schedule.difficulty - 5.0).abs() < 0.1, "from a moderate difficulty: {schedule:?}");
+        assert_eq!(schedule.reps, cued.reps + 1);
+        assert!(!after.hints);
+
+        // Growth without hints is unlocked: it soon passes anything hints alone could earn.
+        let mut s = schedule;
+        for _ in 0..3 {
+            log.push(Review { at: s.due, grade: Grade::Good, hints: false });
+            s = replay(NOW, &log).0;
+        }
+        assert!(s.stability > cued.stability, "{s:?} vs {cued:?}");
+
+        // A first miss without hints is a lapse, but not relearning from scratch.
+        let mut missed = hinted.to_vec();
+        missed.push(review(14, Grade::Again, false));
+        let (schedule, progress) = replay(NOW, &missed);
+        assert!(schedule.is_relearning());
+        assert_eq!(schedule.lapses, 1);
+        assert!(progress.mastery().is_some_and(|m| m >= 0.08));
+    }
+
+    #[test]
+    fn a_first_recall_without_hints_is_plain_fsrs() {
+        let (schedule, _) = replay(NOW, &[review(0, Grade::Good, false)]);
+        assert_eq!(schedule, Schedule::new(NOW).next(Grade::Good, NOW));
+    }
+
+    #[test]
+    fn hints_after_going_without_never_grow_the_stability() {
+        let clean = [review(0, Grade::Good, false), review(3, Grade::Good, false)];
+        let (s, before) = replay(NOW, &clean);
+        let mut log = clean.to_vec();
+        log.push(Review { at: s.due, grade: Grade::Easy, hints: true });
+        let (schedule, after) = replay(NOW, &log);
+        assert_eq!(after.stability, before.stability, "an easy hinted recall adds nothing");
+        assert_eq!(schedule.last_review, Some(s.due));
+        assert!(schedule.due > s.due, "but it is scheduled on from it");
+        assert!(after.hints, "and the next recall offers hints again");
+        assert_eq!(after.fluency, Fluency::Effortful, "a hinted recall shows as effortful");
+
+        log.push(Review { at: schedule.due, grade: Grade::Again, hints: true });
+        let (lapsed, progress) = replay(NOW, &log);
+        assert!(progress.stability < after.stability, "Again with hints still lapses it");
+        assert!(lapsed.is_relearning());
+        assert_eq!(lapsed.due, schedule.due);
+    }
+
+    #[test]
+    fn mastery_runs_on_a_log_scale_from_half_a_day_to_a_year() {
+        let at = |stability: f64| Progress { reviews: 1, stability, ..Progress::NEW }.mastery().unwrap();
+        assert!((at((0.5f64 * 365.0).sqrt()) - 0.5).abs() < 1e-9, "halfway is the geometric mean");
+        assert_eq!(at(0.1), 0.08, "a sliver shows even after Again");
+        assert_eq!(at(0.5), 0.08);
+        assert_eq!(at(360.0), 0.94, "short of a year never looks whole");
+        assert_eq!(at(365.0), 1.0);
+        assert_eq!(at(5000.0), 1.0);
+        assert!(at(10.0) < at(30.0));
+    }
+
+    #[test]
+    fn fluency_follows_recent_grades_and_hints() {
+        use Fluency::*;
+        let fluency = |log: &[Review]| progress_of(log).fluency;
+        assert_eq!(fluency(&[]), New);
+        assert_eq!(fluency(&[review(0, Grade::Easy, true)]), Effortful, "hints cap it");
+        assert_eq!(fluency(&[review(0, Grade::Good, false)]), Clean);
+        assert_eq!(fluency(&[review(0, Grade::Hard, false)]), Effortful);
+        let mut log = vec![review(0, Grade::Good, false), review(2, Grade::Good, false)];
+        assert_eq!(fluency(&log), Clean);
+        log.push(review(6, Grade::Easy, false));
+        assert_eq!(fluency(&log), Fluent, "an easy recall lifts it");
+        log.push(review(60, Grade::Again, false));
+        assert_eq!(fluency(&log), Effortful, "a miss shows at once");
+        log.push(review(60, Grade::Good, false));
+        assert_eq!(fluency(&log), Clean, "and recovers with clean recalls");
+        log.push(review(61, Grade::Easy, true));
+        assert_eq!(fluency(&log), Effortful);
+    }
+
+    #[test]
+    fn expected_gain_peaks_in_the_sweet_spot() {
+        let s = Schedule {
+            due: NOW,
+            stability: 10.0,
+            difficulty: 5.0,
+            reps: 3,
+            lapses: 0,
+            last_review: Some(NOW),
+        };
+        let when = |chance: f64| {
+            (0..).map(|h| NOW + h * 3600).find(|&t| s.recall_chance(t).unwrap() <= chance).unwrap()
+        };
+        let gain = |chance: f64| s.expected_gain(when(chance));
+        assert!(gain(0.75) > gain(0.95), "a fresh passage has little to gain");
+        assert!(gain(0.75) > gain(0.35), "a faded one is likely to fail");
+        assert_eq!(Schedule::new(NOW).expected_gain(NOW), 0.0, "never recalled");
+    }
+
+    #[test]
+    fn letting_go_of_hints_while_relearning_keeps_relearning() {
+        let hinted_again = review(0, Grade::Again, true);
+        let (schedule, _) = replay(NOW, &[hinted_again, review(0, Grade::Again, false)]);
+        assert_eq!(schedule.lapses, 0, "Again while relearning isn't another lapse");
+        assert!(schedule.is_relearning());
+        let later = NOW + 600;
+        let log = [hinted_again, Review { at: later, grade: Grade::Good, hints: false }];
+        let (schedule, _) = replay(NOW, &log);
+        assert_eq!(schedule.due - later, DAY, "Good after Again comes back the next day");
+    }
+
+    #[test]
+    fn a_hinted_recall_after_going_without_is_due_by_its_capped_stability() {
+        let easy = review(0, Grade::Easy, false);
+        let (before, _) = replay(NOW, &[easy]);
+        let hinted = review(90, Grade::Easy, true);
+        let (after, progress) = replay(NOW, &[easy, hinted]);
+        assert!((after.stability - 8.2956).abs() < 1e-6, "{after:?}");
+        assert_eq!(after.stability, before.stability);
+        assert_eq!(progress.stability, before.stability);
+        assert_eq!(after.due - hinted.at, 8 * DAY, "due as the capped stability says: {after:?}");
+        assert_eq!(after.last_review, Some(hinted.at));
+    }
+
+    #[test]
+    fn nothing_is_gained_at_the_longest_interval() {
+        let s = Schedule {
+            due: NOW,
+            stability: MAX_DAYS,
+            difficulty: 5.0,
+            reps: 20,
+            lapses: 0,
+            last_review: Some(NOW),
+        };
+        let now = NOW + MAX_DAYS as i64 * DAY;
+        assert!((s.recall_chance(now).unwrap() - RETENTION).abs() < 1e-4);
+        assert_eq!(s.expected_gain(now), 0.0);
+        let below = Schedule { stability: MAX_DAYS / 2.0, ..s };
+        assert!(below.expected_gain(NOW + (MAX_DAYS / 2.0) as i64 * DAY) > 0.0);
+    }
+
+    #[test]
+    fn reconciling_works_everything_out_from_the_log() {
+        let log = [review(0, Grade::Good, false), review(3, Grade::Again, false)];
+        let recalled = passage(1, &log);
+
+        let mut m = passage(1, &[]);
+        m.reconcile(&log);
+        assert_eq!((m.schedule, m.progress), (recalled.schedule, recalled.progress), "from the log");
+
+        let mut trimmed = recalled.clone();
+        trimmed.reconcile(&log[..1]);
+        assert_eq!(trimmed.schedule, replay(NOW, &log[..1]).0, "a deleted recall is replayed away");
+
+        let mut emptied = recalled.clone();
+        emptied.reconcile(&[]);
+        assert_eq!((emptied.schedule, emptied.progress), (Schedule::new(NOW), Progress::NEW));
+        assert!(emptied.is_new() && !emptied.is_relearning());
+    }
+
+    #[test]
+    fn a_version_is_its_range_translation_start_and_instance() {
+        let m = passage(1, &[]);
+        assert!(m.is_version(m.first, m.last, "kjv", NOW, 0));
+        assert!(!m.is_version(m.first, m.last, "kjv", NOW + 1, 0), "re-added later");
+        assert!(!m.is_version(m.first, m.last, "web", NOW, 0));
+        let longer = VerseRef { verse: 2, ..m.last };
+        assert!(!m.is_version(m.first, longer, "kjv", NOW, 0));
+        assert!(!m.is_version(m.first, m.last, "kjv", NOW, 1), "re-added in the same second");
+    }
+
+    #[test]
+    fn once_without_hints_a_recall_steps_as_replay_does() {
+        let log = [review(0, Grade::Good, false), review(3, Grade::Good, false)];
+        let (s, _) = replay(NOW, &log);
+        for hints in [false, true] {
+            let next = review(9, Grade::Good, hints);
+            let mut full = log.to_vec();
+            full.push(next);
+            assert_eq!(s.step(&next), replay(NOW, &full).0, "hints: {hints}");
+        }
+    }
+
+    #[test]
+    fn a_reference_names_the_last_chapter_only_when_it_is_another() {
+        let isaiah = crate::books::BookId::from_code("ISA").unwrap();
+        let mut m = passage(16, &[]);
+        assert_eq!((m.reference(), m.chapter_and_verses()), ("John 3:16".into(), "3:16".into()));
+        m.last.verse = 18;
+        assert_eq!((m.reference(), m.chapter_and_verses()), ("John 3:16–18".into(), "3:16–18".into()));
+        m.first = VerseRef::new(isaiah, 52, 13);
+        m.last = VerseRef::new(isaiah, 53, 12);
+        assert_eq!(m.reference(), "Isaiah 52:13–53:12");
+        assert_eq!(m.chapter_and_verses(), "52:13–53:12");
+    }
+
+    #[test]
+    fn a_passage_across_chapters_contains_and_overlaps_by_whole_verses() {
+        let isaiah = crate::books::BookId::from_code("ISA").unwrap();
+        let v = |c, n| VerseRef::new(isaiah, c, n);
+        let mut m = passage(1, &[]);
+        (m.first, m.last) = (v(52, 13), v(53, 12));
+        assert!(m.contains(v(52, 15)) && m.contains(v(53, 1)) && m.contains(v(53, 12)));
+        assert!(!m.contains(v(52, 12)) && !m.contains(v(53, 13)) && !m.contains(v(54, 1)));
+        assert!(m.overlaps(v(53, 1), v(53, 5)), "inside the second chapter");
+        assert!(m.overlaps(v(52, 1), v(52, 13)));
+        assert!(m.overlaps(v(53, 12), v(54, 3)));
+        assert!(!m.overlaps(v(52, 1), v(52, 12)));
+        assert!(!m.overlaps(v(53, 13), v(54, 3)));
+        let chapter = |c| crate::books::ChapterIdx::new(isaiah, c).unwrap();
+        assert!(m.covers_chapter(chapter(52)) && m.covers_chapter(chapter(53)));
+        assert!(!m.covers_chapter(chapter(51)) && !m.covers_chapter(chapter(54)));
+        assert!(m.is_version(v(52, 13), v(53, 12), "kjv", NOW, 0));
+        assert!(!m.is_version(v(52, 13), v(52, 12), "kjv", NOW, 0), "the same last verse of another chapter");
+    }
+
+    fn passage(verse: u8, log: &[Review]) -> Memorised {
+        let v = VerseRef::new(crate::books::BookId(42), 3, verse);
+        let (schedule, progress) = replay(NOW, log);
+        Memorised {
+            first: v,
+            last: v,
+            translation: "kjv".into(),
+            created: NOW,
+            schedule,
+            progress,
+            version: 0,
+            instance_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn again_stays_suggested_and_leads() {
+        let now = NOW + 200 * DAY;
+        let again = passage(1, &[review(199, Grade::Good, false), review(199, Grade::Again, false)]);
+        assert!(again.is_relearning());
+        assert!(again.is_suggested(now), "Again isn't steady however recently it was graded");
+        assert!(again.is_suggested(again.schedule.last_review.unwrap()));
+        let fresh = passage(2, &[review(199, Grade::Good, false)]);
+        assert!(!fresh.is_suggested(now));
+        assert!(passage(3, &[]).is_suggested(now));
+        assert_eq!(again.priority_cmp(&passage(3, &[]), now), Ordering::Less);
     }
 
     fn phrase_text(r: &Reveal, texts: &[&str], i: usize) -> String {

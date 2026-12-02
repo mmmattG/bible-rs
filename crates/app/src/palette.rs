@@ -97,7 +97,8 @@ fn command_list(settings: &Settings) -> Vec<(&'static str, IconFn, Vec<&'static 
         ("Bigger text", icons::text_size, vec!["⌘", "+"], Action::FontSize(1.0)),
         ("Smaller text", icons::text_size, vec!["⌘", "−"], Action::FontSize(-1.0)),
         ("Toggle sidebar", icons::sidebar, vec!["⌘", "B"], Action::ToggleSidebar),
-        ("Recall memorised passages", icons::cards, vec![], Action::StartRecall),
+        ("Memory", icons::cards, vec![], Action::OpenPage(crate::pages::Page::Memory)),
+        ("Practise memory: recall passages", icons::cards, vec![], Action::StartRecall),
         ("Export notes as Markdown…", icons::note, vec!["⌘", "E"], Action::Export(ExportKind::Markdown)),
         ("Export notes as JSON…", icons::note, vec!["⇧", "⌘", "E"], Action::Export(ExportKind::Json)),
         ("Import a translation…", icons::book, vec!["⌘", "I"], Action::ImportTranslation),
@@ -313,10 +314,10 @@ impl CommandPalette {
             }
         }
         let ql = q.to_lowercase();
-        // Recalling waits until something is memorised.
-        for (title, icon, keys, action) in
-            command_list(settings).into_iter().filter(|c| memorising || c.3 != Action::StartRecall)
-        {
+        // Memory waits until something is memorised.
+        for (title, icon, keys, action) in command_list(settings).into_iter().filter(|c| {
+            memorising || !matches!(c.3, Action::StartRecall | Action::OpenPage(crate::pages::Page::Memory))
+        }) {
             if q.is_empty() || title.to_lowercase().contains(&ql) {
                 items.push(command(icon, title.to_string(), keys, action));
             }

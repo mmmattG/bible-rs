@@ -75,12 +75,12 @@ typeset, searchable as you type, with highlights, notes and bookmarks kept on yo
 
 **Memorising** (an experiment)
 - Select verses and press M to memorise them; a mark in the margin shows a passage being learnt.
-- Memory in the sidebar recalls the passages due, each in place in the chapter: its words hidden
-  (first letters as hints, or nothing), revealed word by word as you drag across it, swipe with
-  two fingers or click (Space shows a phrase). Then grade it: each grade shows when the passage
-  would come back, as [FSRS](https://github.com/open-spaced-repetition/awesome-fsrs/wiki/ABC-of-FSRS)
-  schedules it. Again brings it back in the same session; with nothing due, Memory is extra
-  practice.
+- Memory in the sidebar opens your collection in **Priority** (Suggested and Steady, ordered by
+  [FSRS](https://github.com/open-spaced-repetition/awesome-fsrs/wiki/ABC-of-FSRS) expected gain) or
+  **Bible order**, with a 1-year mastery ring coloured by fluency and no counts or due dates. Click
+  any passage to recall just that passage in place in the chapter, or click **Practise** (or a
+  book's Practise button) to walk through what's suggested. Each passage remembers its own hint
+  mode (first letters or none).
 
 **Translations**
 - Instant switching (⌘1…⌘9 or the toolbar), parallel columns (⌘⇧P) aligned verse by verse, and a
@@ -384,10 +384,11 @@ UniFFI (`crates/ffi`). It has the Mac's typesetting, themes and colours. You can
 bookmark, copy or share verses. Swipe right on the reader, or tap the current reference, to open
 the book drawer. Choose a chapter to navigate; swipe left or tap outside to close it.
 
-Memorising starts as on the Mac: Memorise in the selection bar. Study › Memory then lists every
-passage by reference, each with the estimated chance you'd recall it now, in one of two orders:
-Fading (the least likely first) or Bible order. Recall goes down the list from the top, or from
-the passage you tap. Nothing is ever due, so you can recall any passage whenever you like.
+Memorising works as on the Mac: Memorise in the selection bar, then Study › Memory lists every
+passage by reference with its 1-year mastery ring and fluency colour, in **Priority** (Suggested
+and Steady) or **Bible order** (with per-book Practise). Tap any passage to recall just that one,
+or tap **Practise** to walk through what's suggested. Each passage keeps its own hint mode, with no
+counts, percentages or due dates.
 
 Recalling, tap for the next word, or swipe right anywhere on the page to reveal the passage and
 left to hide it again. Swipes don't open the book drawer while you recall.

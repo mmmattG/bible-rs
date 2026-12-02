@@ -44,6 +44,7 @@ pub struct Palette {
     pub accent_soft: u32,
     pub selection: u32,
     pub danger: u32,
+    pub success: u32,
     /// Highlight fills under the text, in [`HighlightColor`] order.
     pub highlights: Vec<u32>,
     /// The highlight colours as swatches (the same in every theme).
@@ -84,6 +85,7 @@ pub fn palette(theme: ThemeName) -> Palette {
         accent_soft: role("accent_soft"),
         selection: role("selection"),
         danger: role("danger"),
+        success: role("success"),
         highlights: HIGHLIGHTS.iter().map(|(_, name)| hex(&highlight[name][theme.key()])).collect(),
         swatches: HIGHLIGHTS.iter().map(|(_, name)| hex(&highlight[name]["swatch"])).collect(),
     }
@@ -127,6 +129,7 @@ mod tests {
                 p.accent_soft,
                 p.selection,
                 p.danger,
+                p.success,
             ];
             assert!(all.iter().chain(&p.highlights).chain(&p.swatches).all(|&c| c != 0), "{theme:?}");
             assert_eq!((p.highlights.len(), p.swatches.len()), (6, 6));

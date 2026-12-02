@@ -1,15 +1,27 @@
 import SwiftUI
 
-/// Bookmarks, highlights and notes, newest first.
+/// Where Study can go: for now, only Memory.
+enum StudyDestination: Hashable {
+    case memory
+}
+
+/// Bookmarks, highlights and notes, newest first, and the way into Memory.
 struct StudyView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     let theme: Theme
+    @State private var path: [StudyDestination]
     @State private var kind = StudyKind.bookmarks
     @State private var items: [StudyItem] = []
 
+    /// `openMemory` opens straight on Memory, with Study one step back.
+    init(theme: Theme, openMemory: Bool = false) {
+        self.theme = theme
+        _path = State(initialValue: openMemory ? [.memory] : [])
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 ForEach(items, id: \.rowID) { item in
                     Button {
@@ -62,6 +74,11 @@ struct StudyView: View {
             }
             .navigationTitle("Study")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: StudyDestination.self) { destination in
+                switch destination {
+                case .memory: MemoryView(theme: theme)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

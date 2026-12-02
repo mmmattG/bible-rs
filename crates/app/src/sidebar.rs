@@ -488,19 +488,18 @@ impl Sidebar {
                         }
                         // Memory shows once something is memorised.
                         if study.has_memorised() {
-                            let due = study.due_count(crate::time::end_of_today());
                             let r = row(
                                 ui,
                                 p,
                                 &Row {
                                     icon: Some(crate::icons::cards),
                                     label: "Memory",
-                                    count: (due > 0).then(|| due.to_string()),
+                                    selected: env.page == crate::pages::Page::Memory,
                                     ..Row::default()
                                 },
                             );
                             if r.clicked() {
-                                actions.push(Action::StartRecall);
+                                actions.push(Action::OpenPage(crate::pages::Page::Memory));
                             }
                         }
                         section(ui, p, "Library", false);

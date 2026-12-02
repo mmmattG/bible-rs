@@ -278,7 +278,8 @@ pub struct VerseMarks {
     pub highlight: Option<HighlightColor>,
     pub note: bool,
     pub bookmark: bool,
-    /// The first verse of a passage being memorised.
+    /// The first verse in this chapter of a passage being memorised: where it starts, or the
+    /// chapter's first verse for one that runs on from the chapter before.
     pub memorised: bool,
 }
 
@@ -319,13 +320,31 @@ pub enum ExportFormat {
 pub struct MemorisedPassage {
     pub first: VerseRef,
     pub last: VerseRef,
+    /// The chapter of its first verse.
     pub chapter_index: u16,
-    /// "John 3:16" or "John 3:16–18".
+    /// The chapter of its last verse: `chapter_index` unless it runs on into later chapters.
+    pub last_chapter_index: u16,
+    /// "John 3:16", "John 3:16–18" or "Isaiah 52:13–53:12".
     pub reference: String,
+    /// The reference without the book: "3:16", "3:16–18" or "52:13–53:12".
+    pub chapter_and_verses: String,
     /// The translation it is learnt in.
     pub translation: String,
-    /// The estimated chance, from 0 to 1, of recalling it now. `None` until its first recall.
-    pub recall_chance: Option<f64>,
+    /// Unix seconds when this version was added: with its range and translation, it tells it
+    /// from a replacement at the same first verse.
+    pub created: i64,
+    /// Tells this instance from a replacement with the same range, translation and start (added
+    /// again in the same second, say). Lasts only while the app runs.
+    pub version: u64,
+    /// Worth recalling now: never recalled, relearning, or less than 90% likely to come back.
+    pub suggested: bool,
+    /// Last graded Again.
+    pub relearning: bool,
+    /// How well it is known, from 0 to 1 (a year's stability). `None` until its first recall.
+    pub mastery: Option<f64>,
+    pub fluency: MemoryFluency,
+    /// Whether its next recall starts with first letters as hints.
+    pub default_hints: bool,
 }
 
 impl MemorisedPassage {
@@ -334,9 +353,39 @@ impl MemorisedPassage {
             first: m.first.into(),
             last: m.last.into(),
             chapter_index: m.first.chapter_idx().0,
+            last_chapter_index: m.last.chapter_idx().0,
             reference: m.reference(),
+            chapter_and_verses: m.chapter_and_verses(),
             translation: m.translation.clone(),
-            recall_chance: m.schedule.recall_chance(now),
+            created: m.created,
+            version: m.version,
+            suggested: m.is_suggested(now),
+            relearning: m.is_relearning(),
+            mastery: m.progress.mastery(),
+            fluency: m.progress.fluency.into(),
+            default_hints: m.progress.hints,
+        }
+    }
+}
+
+/// How easily a passage comes back, from its recent grades and whether they had hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MemoryFluency {
+    /// Never recalled.
+    New,
+    Effortful,
+    Clean,
+    Fluent,
+}
+
+impl From<bible_core::memory::Fluency> for MemoryFluency {
+    fn from(f: bible_core::memory::Fluency) -> Self {
+        use bible_core::memory::Fluency;
+        match f {
+            Fluency::New => MemoryFluency::New,
+            Fluency::Effortful => MemoryFluency::Effortful,
+            Fluency::Clean => MemoryFluency::Clean,
+            Fluency::Fluent => MemoryFluency::Fluent,
         }
     }
 }
@@ -344,8 +393,9 @@ impl MemorisedPassage {
 /// How a list of memorised passages is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MemoryOrder {
-    /// The least likely to be recalled first, led by those never recalled.
-    Fading,
+    /// Suggested first: relearning, then what a recall now would strengthen most, then never
+    /// recalled. Then the rest, those most worth practising early first.
+    Priority,
     /// As the Bible has them.
     Bible,
 }
@@ -353,7 +403,7 @@ pub enum MemoryOrder {
 impl From<MemoryOrder> for bible_core::memory::MemoryOrder {
     fn from(order: MemoryOrder) -> Self {
         match order {
-            MemoryOrder::Fading => bible_core::memory::MemoryOrder::Fading,
+            MemoryOrder::Priority => bible_core::memory::MemoryOrder::Priority,
             MemoryOrder::Bible => bible_core::memory::MemoryOrder::Bible,
         }
     }
@@ -917,6 +967,7 @@ impl Bible {
             _ => (1..=c.kjv_verses()).collect(),
         };
         let study = self.study();
+        let first_number = numbers.first().copied();
         numbers
             .into_iter()
             .filter_map(|n| {
@@ -926,7 +977,9 @@ impl Bible {
                     highlight: study.highlight(r).map(Into::into),
                     note: study.note(r).is_some(),
                     bookmark: study.is_bookmarked(r),
-                    memorised: study.memorised_at(r).is_some_and(|m| m.first == r),
+                    memorised: study.memorised_at(r).is_some_and(|m| {
+                        m.first == r || (m.first.chapter_idx() < c && Some(n) == first_number)
+                    }),
                 };
                 (marks.highlight.is_some() || marks.note || marks.bookmark || marks.memorised)
                     .then_some(marks)
@@ -1020,7 +1073,8 @@ impl Bible {
         })
     }
 
-    /// Starts memorising verses `first..=last` of one chapter as `translation` has them.
+    /// Starts memorising verses `first..=last` of one book, perhaps across chapters, as
+    /// `translation` has them.
     pub fn memorise(&self, first: VerseRef, last: VerseRef, translation: String) -> Result<(), BibleError> {
         Ok(self.study().memorise(first.core()?, last.core()?, &translation)?)
     }
@@ -1046,20 +1100,47 @@ impl Bible {
             .collect()
     }
 
-    /// Whether `translation` has all of a passage, so recalling it there tests all of it.
+    /// Whether `translation` has all of a passage, in every chapter it spans, so recalling it
+    /// there tests all of it.
     pub fn has_passage(&self, translation: String, passage: MemorisedPassage) -> bool {
-        let c = ChapterIdx(passage.chapter_index.min(CHAPTER_COUNT as u16 - 1));
-        match self.library().chapter(&translation, c) {
-            Chapter::Ready(t) => t.has_passage(c, passage.first.verse, passage.last.verse),
+        let (Ok(first), Ok(last)) = (passage.first.core(), passage.last.core()) else { return false };
+        if first.book != last.book || last < first {
+            return false;
+        }
+        let library = self.library();
+        first.chapter_idx().through(last.chapter_idx()).all(|c| match library.chapter(&translation, c) {
+            Chapter::Ready(t) => t.has_verse_range_in(c, first, last),
             // An online chapter still on its way: the reader finds out when it arrives.
             Chapter::Pending => true,
             _ => false,
-        }
+        })
     }
 
-    /// Records a recall of the passage that starts at `first`, scheduling it again.
-    pub fn review(&self, first: VerseRef, grade: RecallGrade) -> Result<(), BibleError> {
-        Ok(self.study().review(first.core()?, grade.into(), study::now())?)
+    /// Records a recall of the passage that starts at `first`, with first letters as hints or
+    /// not, scheduling it again.
+    pub fn review(&self, first: VerseRef, grade: RecallGrade, hints: bool) -> Result<(), BibleError> {
+        Ok(self.study().review(first.core()?, grade.into(), hints, study::now())?)
+    }
+
+    /// Records a recall of `passage` as [`review`](Self::review) does, but only while it is still
+    /// the version being memorised: one replaced or forgotten since the recall started (by a
+    /// sync, say) isn't graded. Whether the recall was recorded.
+    pub fn review_passage(
+        &self,
+        passage: MemorisedPassage,
+        grade: RecallGrade,
+        hints: bool,
+    ) -> Result<bool, BibleError> {
+        let (first, last) = (passage.first.core()?, passage.last.core()?);
+        let mut study = self.study();
+        let current = study.memorised_at(first).is_some_and(|m| {
+            m.is_version(first, last, &passage.translation, passage.created, passage.version)
+        });
+        if !current {
+            return Ok(false);
+        }
+        study.review(first, grade.into(), hints, study::now())?;
+        Ok(true)
     }
 
     pub fn setting(&self, key: String) -> Option<String> {

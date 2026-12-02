@@ -61,7 +61,9 @@ struct Theme: Equatable {
     let name: ThemeName
     let paper, surface, glass, fill, fillStrong, separator, border: UIColor
     let ink, ink2, ink3, verse, rubric: UIColor
-    let accent, onAccent, accentSoft, selection, danger: UIColor
+    let accent, onAccent, accentSoft, selection, danger, success: UIColor
+    /// Warm ochre for a passage that still takes effort, at 5:1 or more on the paper.
+    let effort: UIColor
     private let highlights: [UIColor]
     private let swatches: [UIColor]
 
@@ -97,6 +99,13 @@ struct Theme: Equatable {
         accentSoft = UIColor(rgba: p.accentSoft)
         selection = UIColor(rgba: p.selection)
         danger = UIColor(rgba: p.danger)
+        success = UIColor(rgba: p.success)
+        effort =
+            switch name {
+            case .light: UIColor(rgba: 0x9A_5A_0A_FF)
+            case .sepia: UIColor(rgba: 0x87_4D_09_FF)
+            case .dark: UIColor(rgba: 0xE0_A8_4E_FF)
+            }
         highlights = p.highlights.map(UIColor.init(rgba:))
         swatches = p.swatches.map(UIColor.init(rgba:))
     }
@@ -110,6 +119,16 @@ struct Theme: Equatable {
     func highlight(_ color: HighlightColor) -> UIColor { highlights[color.order] }
     /// The colour as a swatch in pickers and lists.
     func swatch(_ color: HighlightColor) -> UIColor { swatches[color.order] }
+
+    /// How easily a passage comes back, as the colour of its mastery ring.
+    func fluencyColor(_ fluency: MemoryFluency) -> UIColor {
+        switch fluency {
+        case .new: ink3
+        case .effortful: effort
+        case .clean: accent
+        case .fluent: success
+        }
+    }
 }
 
 extension Color {

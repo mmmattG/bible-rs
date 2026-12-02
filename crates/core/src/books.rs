@@ -255,6 +255,11 @@ impl ChapterIdx {
         (0..CHAPTER_COUNT as u16).map(ChapterIdx)
     }
 
+    /// This chapter and those after it up to `last`, in order (none when `last` comes first).
+    pub fn through(self, last: ChapterIdx) -> impl Iterator<Item = ChapterIdx> {
+        (self.0..=last.0).map(ChapterIdx)
+    }
+
     pub fn display(self) -> String {
         format!("{} {}", self.book().ref_name(), self.chapter())
     }
