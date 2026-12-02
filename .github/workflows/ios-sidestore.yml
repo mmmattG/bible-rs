@@ -15,7 +15,7 @@ on:
         required: false
         type: string
       version:
-        description: "Override CFBundleShortVersionString (default: Cargo.toml version)"
+        description: "Override CFBundleShortVersionString (default: <major>.<minor>.<build>)"
         required: false
         type: string
       build_number:
@@ -91,8 +91,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          version="${INPUT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
           build_number="${INPUT_BUILD_NUMBER:-$(git rev-list --count HEAD)}"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            version="$INPUT_VERSION"
+          else
+            # SideStore's InstalledApp.hasUpdate compares only SemanticVersion(version)
+            # (CFBundleShortVersionString) and ignores buildVersion, so the marketing
+            # version must strictly increase on every build for in-app Update detection.
+            base_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+            major_minor="$(printf '%s' "$base_version" | cut -d. -f1,2)"
+            version="${major_minor}.${build_number}"
+          fi
           source_branch="${INPUT_SOURCE_BRANCH:-main}"
 
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
@@ -180,18 +189,35 @@ jobs:
           set -euo pipefail
           title="Bible iOS ${VERSION} (build ${BUILD_VERSION})"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$IPA_PATH" --clobber
-            gh release edit "$TAG" --title "$title" --notes-file "$NOTES_FILE" --draft=false
-          else
-            if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+          retry() {
+            local attempt=1
+            local max_attempts=5
+            local delay=5
+            until "$@"; do
+              if (( attempt >= max_attempts )); then
+                return 1
+              fi
+              echo "Command failed (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          publish_release() {
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$IPA_PATH" --clobber &&
+                gh release edit "$TAG" --title "$title" --notes-file "$NOTES_FILE" --draft=false
+            elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
               gh release create "$TAG" "$IPA_PATH" --verify-tag \
                 --title "$title" --notes-file "$NOTES_FILE"
             else
               gh release create "$TAG" "$IPA_PATH" --target "$GITHUB_SHA" \
                 --title "$title" --notes-file "$NOTES_FILE"
             fi
-          fi
+          }
+
+          retry publish_release
 
           download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA_NAME}"
           release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
